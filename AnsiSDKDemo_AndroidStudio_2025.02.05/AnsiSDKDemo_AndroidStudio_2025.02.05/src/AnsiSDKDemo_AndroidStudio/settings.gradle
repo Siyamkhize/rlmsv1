@@ -1,3 +1,0 @@
-include ':androidHelper'
-include ':ftrAnsiSDKDemo_Android'
-include ':ftrScanApiAndroidHelper'
