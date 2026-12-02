@@ -1,27 +1,37 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:http/http.dart' as http;
+
 import 'dart:convert';
 import 'dart:collection';
 import 'dart:io'; // Added for File operations
+
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart' show ConflictAlgorithm;
+
 import 'utils/sqflite_platform.dart';
 import 'utils/connectivity_utils.dart';
+
 import 'package:intl/intl.dart';
 import 'package:geolocator/geolocator.dart';
+
 import 'dart:async';
 import 'dart:math' as math;
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_doc_scanner/flutter_doc_scanner.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:signature/signature.dart'; // Added for signature capture
 import 'package:path_provider/path_provider.dart'; // Added for file paths
+
 import 'EnrollmentPage.dart';
 import 'services/fingerprint_service.dart';
 import 'services/secure_location_service.dart'; // Added for future location improvements
-import 'DetailsPage.dart';
 import 'LearnerDetailsPage.dart';
 import 'sick_note_page.dart';
-import 'backup_clock_in_page.dart'; // Added for backup clock-in navigation
+// import 'backup_clock_in_page.dart'; // Temporarily commented - analyzer issue
 import 'signature_geofence_clock_in_page.dart'; // Added for signature+geofence clock-in
+import 'mtl_session_clock_in_page.dart'; // Added for MTL session-based clock-in
 import 'database_helper.dart';
 import 'sync_service.dart'
     show syncSingleClockIn, syncSingleClockOut, SyncService;
@@ -31,7 +41,6 @@ import 'utils/scanner_pdf_resolver.dart';
 import 'services/timezone_validator.dart';
 import 'utils/document_scanner_manager.dart';
 import 'utils/monitoring_mixin.dart';
-import 'debug_log_viewer.dart';
 import 'services/futronic_service.dart' as futronic;
 import 'services/database_coordinator.dart';
 
@@ -39,6 +48,8 @@ import 'config.dart';
 import 'utils/learner_profile_validation.dart';
 import 'mixins/learner_clockin_gates_mixin.dart';
 import 'services/learner_document_clockin_service.dart';
+import 'services/gendac_bridge.dart';
+import 'gendac_biometric_page.dart';
 
 // Extension must be top-level
 extension StringCasingExtension on String {
@@ -52,11 +63,7 @@ class ClockInPage extends StatefulWidget {
   final String classID;
   final List<dynamic> learners;
 
-  const ClockInPage({
-    super.key,
-    required this.classID,
-    required this.learners,
-  });
+  const ClockInPage({super.key, required this.classID, required this.learners});
 
   @override
   State<ClockInPage> createState() => _ClockInPageState();
@@ -81,8 +88,9 @@ class _ClockInPageState extends State<ClockInPage>
   final Queue<Map<String, dynamic>> _requestQueue =
       Queue<Map<String, dynamic>>();
   bool _isProcessingQueue = false;
-  final Duration _requestDelay =
-      const Duration(milliseconds: 500); // 500ms between requests
+  final Duration _requestDelay = const Duration(
+    milliseconds: 500,
+  ); // 500ms between requests
   DateTime? _lastRequestTime;
   final int _maxConcurrentRequests = 3;
   int _activeRequests = 0;
@@ -128,8 +136,10 @@ class _ClockInPageState extends State<ClockInPage>
     WidgetsBinding.instance.addObserver(this);
     ensureSqflitePlatformInitialized();
     ClockingLogger.instance.initialize();
-    ClockingLogger.instance.logAppLifecycle('Clock-in page initialized',
-        details: 'ClassID: ${widget.classID}');
+    ClockingLogger.instance.logAppLifecycle(
+      'Clock-in page initialized',
+      details: 'ClassID: ${widget.classID}',
+    );
     _initializeData();
     // _initializeCamera();  // Temporarily disabled due to Java 21 compatibility issues
     _initializeSensor(); // Add sensor initialization
@@ -143,8 +153,9 @@ class _ClockInPageState extends State<ClockInPage>
 
   void _setupGpsListener() {
     // Listen to the shared accuracy stream from the service
-    _serviceAccuracySub =
-        SecureLocationService.accuracyStream.listen((accuracy) {
+    _serviceAccuracySub = SecureLocationService.accuracyStream.listen((
+      accuracy,
+    ) {
       if (mounted) {
         setState(() {
           _currentGpsAccuracy = accuracy;
@@ -162,36 +173,45 @@ class _ClockInPageState extends State<ClockInPage>
         accuracy: LocationAccuracy.high,
         distanceFilter: 5, // Update every 5 meters
       ),
-    ).listen((pos) {
-      if (mounted) {
-        bool withinRange = false;
-        if (_siteLat != null && _siteLon != null) {
-          final distance = _calculateDistance(
-              pos.latitude, pos.longitude, _siteLat!, _siteLon!);
-          // Use the same dynamic radius logic as the geofence check
-          final effectiveRadius = (50.0 + pos.accuracy).clamp(50.0, 60.0);
-          withinRange = distance <= effectiveRadius;
-        }
+    ).listen(
+      (pos) {
+        if (mounted) {
+          bool withinRange = false;
+          if (_siteLat != null && _siteLon != null) {
+            final distance = _calculateDistance(
+              pos.latitude,
+              pos.longitude,
+              _siteLat!,
+              _siteLon!,
+            );
+            // Use the same dynamic radius logic as the geofence check
+            final effectiveRadius = (50.0 + pos.accuracy).clamp(50.0, 60.0);
+            withinRange = distance <= effectiveRadius;
+          }
 
-        setState(() {
-          _currentGpsAccuracy = pos.accuracy;
-          _isWithinRange = withinRange;
-        });
-      }
-    }, onError: (e) {
-      print('[GPS_LIVE] Tracking error: $e');
-    });
+          setState(() {
+            _currentGpsAccuracy = pos.accuracy;
+            _isWithinRange = withinRange;
+          });
+        }
+      },
+      onError: (e) {
+        debugPrint('[GPS_LIVE] Tracking error: $e');
+      },
+    );
   }
 
   void _warmUpGPS() {
     // Start getting position in background so it's ready when they click
-    print('[GPS_WARMUP] Proactively warming up GPS for clock-in...');
+    debugPrint('[GPS_WARMUP] Proactively warming up GPS for clock-in...');
     SecureLocationService.getSecurePosition().then((result) {
-      print(
-          '[GPS_WARMUP] Warm-up complete: ${result.position.accuracy.toStringAsFixed(1)}m');
+      debugPrint(
+        '[GPS_WARMUP] Warm-up complete: ${result.position.accuracy.toStringAsFixed(1)}m',
+      );
     }).catchError((e) {
-      print(
-          '[GPS_WARMUP] Warm-up failed (expected if permissions missing): $e');
+      debugPrint(
+        '[GPS_WARMUP] Warm-up failed (expected if permissions missing): $e',
+      );
     });
   }
 
@@ -280,18 +300,19 @@ class _ClockInPageState extends State<ClockInPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
-    print('[DOC_SCAN] App lifecycle state changed to: $state');
+    debugPrint('[DOC_SCAN] App lifecycle state changed to: $state');
 
     if (state == AppLifecycleState.resumed) {
-      print('[DOC_SCAN] App resumed - checking if scanner was active');
+      debugPrint('[DOC_SCAN] App resumed - checking if scanner was active');
       // App has resumed, possibly from document scanner
       // Reset scanner state to prevent stuck SCAN_IN_PROGRESS
       final scannerManager = DocumentScannerManager();
 
       // CRITICAL FIX: Check if scanner was in problematic state
       if (scannerManager.isInProblematicState()) {
-        print(
-            '[DOC_SCAN] WARNING: Scanner was in problematic state - potential plugin crash');
+        debugPrint(
+          '[DOC_SCAN] WARNING: Scanner was in problematic state - potential plugin crash',
+        );
         scannerManager.recoverFromProblematicState();
 
         // Show user-friendly message about the interruption
@@ -310,9 +331,9 @@ class _ClockInPageState extends State<ClockInPage>
         scannerManager.reset();
       }
     } else if (state == AppLifecycleState.paused) {
-      print('[DOC_SCAN] App paused - possibly opening scanner');
+      debugPrint('[DOC_SCAN] App paused - possibly opening scanner');
     } else if (state == AppLifecycleState.detached) {
-      print('[DOC_SCAN] App detached - resetting scanner state');
+      debugPrint('[DOC_SCAN] App detached - resetting scanner state');
       DocumentScannerManager().forceReset(); // Fire and forget
     }
   }
@@ -322,8 +343,7 @@ class _ClockInPageState extends State<ClockInPage>
     debugPrint('[INIT] Checking initial connectivity...');
     try {
       final connectivityResult = await Connectivity().checkConnectivity();
-      final isConnected = connectivityResult.isNotEmpty &&
-          connectivityResult.first != ConnectivityResult.none;
+      final isConnected = !connectivityResult.contains(ConnectivityResult.none);
 
       debugPrint('[INIT] Connectivity result: $connectivityResult');
       debugPrint('[INIT] Initial connection status: $isConnected');
@@ -363,8 +383,9 @@ class _ClockInPageState extends State<ClockInPage>
 
       // Rate limiting: ensure minimum delay between requests
       if (_lastRequestTime != null) {
-        final timeSinceLastRequest =
-            DateTime.now().difference(_lastRequestTime!);
+        final timeSinceLastRequest = DateTime.now().difference(
+          _lastRequestTime!,
+        );
         if (timeSinceLastRequest < _requestDelay) {
           await Future.delayed(_requestDelay - timeSinceLastRequest);
         }
@@ -383,7 +404,7 @@ class _ClockInPageState extends State<ClockInPage>
         }
       }).catchError((error) {
         _activeRequests--;
-        print('[QUEUE] Error processing request: $error');
+        debugPrint('[QUEUE] Error processing request: $error');
         // Continue processing queue even if one request fails
         if (_requestQueue.isNotEmpty &&
             _activeRequests < _maxConcurrentRequests) {
@@ -421,21 +442,403 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   Future<bool> _performClockInSync(
-      String learnerId, Map<String, dynamic> attendance) async {
+    String learnerId,
+    Map<String, dynamic> attendance,
+  ) async {
     return await syncSingleClockIn(attendance);
   }
 
   Future<bool> _performClockOutSync(
-      String learnerId, Map<String, dynamic> attendance) async {
+    String learnerId,
+    Map<String, dynamic> attendance,
+  ) async {
     return await syncSingleClockOut(attendance);
+  }
+
+  // ======================= Gendac biometric integration =======================
+  // Sends the SyncRequest / ClockInRequest to the Gendac scanning app
+  // (za.co.mtl.rlms) and records attendance from the returned result.
+
+  static const _gendacTag = '[GENDAC]';
+  bool _isGendacBusy = false;
+
+  String _learnerName(dynamic l) => (l['name'] ?? l['Name'] ?? '').toString();
+  String _learnerSurname(dynamic l) =>
+      (l['surname'] ?? l['Surname'] ?? '').toString();
+  String _learnerIdNumber(dynamic l) {
+    final v = (l['id_number'] ??
+            l['idNumber'] ??
+            l['IdNumber'] ??
+            l['IDNumber'] ??
+            '')
+        .toString()
+        .trim();
+    if (v.isEmpty || v.toLowerCase() == 'unknown') return '';
+    return v;
+  }
+
+  String _learnerId(dynamic l) =>
+      (l['learner_id'] ?? l['LearnerID'] ?? l['learnerId'] ?? '').toString();
+
+  /// 'Sync Biometrics' app bar action: sends the facilitator + all learners of
+  /// this class to the Gendac app so their faceprints can be fetched.
+  Future<void> _sendGendacSync() async {
+    if (_isGendacBusy) {
+      _showGendacInfo('A biometric operation is already in progress.');
+      return;
+    }
+    final installed = await GendacBridge.isGendacInstalled();
+    if (!installed) {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+      return;
+    }
+    final sessionId = await GendacBridge.currentSessionId();
+    if (sessionId == null || sessionId.isEmpty) {
+      _showGendacError(
+        'No active session. Please log in again to get a session token.',
+      );
+      return;
+    }
+
+    // People = facilitator (with a recorded ID number) + the class learners.
+    final people = <GendacPerson>[];
+    try {
+      final facilitator = await DatabaseHelper().getFacilitatorDetailsByClassID(
+        widget.classID,
+      );
+      final facId = (facilitator['f_IDNumber'] ?? '').toString();
+      if (facId.isNotEmpty) {
+        people.add(
+          GendacPerson(
+            idNumber: facId,
+            name: (facilitator['firstName'] ?? '').toString(),
+            surname: (facilitator['lastName'] ?? '').toString(),
+            personType: 'Facilitator',
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('[$_gendacTag] Could not load facilitator details: $e');
+    }
+    for (final l in widget.learners) {
+      final idNumber = _learnerIdNumber(l);
+      if (idNumber.isEmpty) continue;
+      people.add(
+        GendacPerson(
+          idNumber: idNumber,
+          name: _learnerName(l),
+          surname: _learnerSurname(l),
+          personType: 'Learner',
+        ),
+      );
+    }
+    if (people.isEmpty) {
+      _showGendacError('No people with ID numbers found for this class.');
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Sync Biometrics'),
+        content: Text(
+          'Send ${people.length} people (facilitator + learners) to the Gendac app to fetch their biometric templates?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Start Sync'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    setState(() => _isGendacBusy = true);
+    _showGendacInfo('Biometric sync running in the Gendac app...');
+    try {
+      final result = await GendacBridge.sendSync(
+        sessionId: sessionId,
+        people: people,
+      );
+      if (result.success) {
+        _showGendacSuccess('Biometric sync completed successfully.');
+      } else {
+        _showGendacError(
+          'Biometric sync failed: ${result.reason ?? 'unknown reason'}',
+        );
+      }
+    } on GendacNotInstalledException {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+    } on TimeoutException {
+      _showGendacError(
+        'Biometric sync timed out. The Gendac app did not respond in time.',
+      );
+    } catch (e) {
+      _showGendacError('Biometric sync failed: $e');
+    } finally {
+      if (mounted) setState(() => _isGendacBusy = false);
+    }
+  }
+
+  /// 'Biometric Clock-In' app bar action: pick a learner, pick the request
+  /// type, then let the Gendac app verify their face.
+  /// 'Biometric Clock-In' app bar action — navigate to the full biometric page.
+  Future<void> _startGendacScan() async {
+    if (_isGendacBusy) {
+      _showGendacInfo('A biometric operation is already in progress.');
+      return;
+    }
+    final installed = await GendacBridge.isGendacInstalled();
+    if (!installed) {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+      return;
+    }
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GendacBiometricPage(
+          classID: widget.classID,
+          learners: List.from(widget.learners),
+          isConnected: _isConnected,
+        ),
+      ),
+    );
+    // Refresh clocking state when returning from the biometric page.
+    await _loadLearnersFromLocalDatabase();
+  }
+
+  Future<void> _runGendacScan(dynamic learner, String requestType) async {
+    final learnerId = _learnerId(learner);
+    final idNumber = _learnerIdNumber(learner);
+
+    setState(() => _isGendacBusy = true);
+    _showGendacInfo(
+      'Face scan running in the Gendac app for ${_learnerName(learner)}...',
+    );
+
+    try {
+      final sessionId = await GendacBridge.currentSessionId();
+      final result = await GendacBridge.sendClockIn(
+        sessionId: sessionId,
+        requestType: requestType,
+        person: GendacPerson(
+          idNumber: idNumber,
+          name: _learnerName(learner),
+          surname: _learnerSurname(learner),
+          personType: 'Learner',
+        ),
+        screen: 'clock_in:${widget.classID}',
+      );
+
+      if (!result.success) {
+        _showGendacError(
+          'Biometric scan failed: ${result.reason ?? 'unknown reason'}',
+        );
+        return;
+      }
+
+      switch (requestType) {
+        case 'ClockIn':
+          await _recordGendacClockIn(learner, learnerId);
+          break;
+        case 'ClockOut':
+          await _recordGendacClockOut(learner, learnerId);
+          break;
+        default:
+          // RandomClock / EquipmentAcknowledgement: the Gendac app records
+          // these against the session; nothing to store locally.
+          _showGendacSuccess(
+            'Biometric $requestType verified for ${_learnerName(learner)}.',
+          );
+      }
+    } on GendacNotInstalledException {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+    } on TimeoutException {
+      _showGendacError(
+        'Biometric scan timed out. The Gendac app did not return a result.',
+      );
+    } catch (e) {
+      _showGendacError('Biometric scan failed: $e');
+    } finally {
+      if (mounted) setState(() => _isGendacBusy = false);
+    }
+  }
+
+  Future<Position?> _positionForGendac() async {
+    try {
+      return await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 20),
+        ),
+      );
+    } catch (e) {
+      debugPrint('[$_gendacTag] High accuracy GPS failed, trying cached: $e');
+      try {
+        return await Geolocator.getLastKnownPosition();
+      } catch (_) {
+        return null;
+      }
+    }
+  }
+
+  Future<void> _recordGendacClockIn(dynamic learner, String learnerId) async {
+    final now = DateTime.now();
+    final clockInTime = DateFormat('HH:mm:ss').format(now);
+    final clockDate = DateFormat('yyyy-MM-dd').format(now);
+    final position = await _positionForGendac();
+
+    final attendance = {
+      'LearnerID': learnerId,
+      'clock_in_time': clockInTime,
+      'clock_out_time': '',
+      'contact_time': '',
+      'clock_date': clockDate,
+      'classID': widget.classID,
+      'synced': 0,
+      'user_latitude': position?.latitude.toString() ?? '0',
+      'user_longitude': position?.longitude.toString() ?? '0',
+      'user_accuracy': position?.accuracy.toString() ?? '0',
+    };
+
+    try {
+      final db = await DatabaseHelper().database;
+      await db.insert(
+          'learner_clocking',
+          {
+            'LearnerID': learnerId,
+            'ClassID': widget.classID,
+            'clock_in_time': clockInTime,
+            'clock_date': clockDate,
+            'latitude': position?.latitude ?? 0,
+            'longitude': position?.longitude ?? 0,
+            'gps_accuracy': position?.accuracy ?? 0,
+            'clocking_type': 'gendac_biometric',
+            'synced': 0,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace);
+    } catch (e) {
+      debugPrint('[$_gendacTag] Local clock-in insert failed: $e');
+    }
+
+    if (_isConnected) {
+      try {
+        final synced = await syncSingleClockIn(attendance);
+        if (synced) {
+          final db = await DatabaseHelper().database;
+          await db.update(
+            'learner_clocking',
+            {'synced': 1},
+            where: 'LearnerID = ? AND clock_date = ?',
+            whereArgs: [learnerId, clockDate],
+          );
+        }
+      } catch (e) {
+        debugPrint(
+          '[$_gendacTag] Server sync of biometric clock-in failed: $e',
+        );
+      }
+    }
+
+    if (mounted) {
+      setState(() => clockInTimes[learnerId] = clockInTime);
+    }
+    _showGendacSuccess(
+      'Biometric clock-in recorded for ${_learnerName(learner)} $clockInTime',
+    );
+  }
+
+  Future<void> _recordGendacClockOut(dynamic learner, String learnerId) async {
+    final now = DateTime.now();
+    final clockOutTime = DateFormat('HH:mm:ss').format(now);
+    final clockDate = DateFormat('yyyy-MM-dd').format(now);
+    final position = await _positionForGendac();
+
+    try {
+      final db = await DatabaseHelper().database;
+      await db.update(
+        'learner_clocking',
+        {'clock_out_time': clockOutTime},
+        where: 'LearnerID = ? AND clock_date = ?',
+        whereArgs: [learnerId, clockDate],
+      );
+    } catch (e) {
+      debugPrint('[$_gendacTag] Local clock-out update failed: $e');
+    }
+
+    final attendance = {
+      'LearnerID': learnerId,
+      'clock_in_time': clockInTimes[learnerId] ?? '',
+      'clock_out_time': clockOutTime,
+      'clock_date': clockDate,
+      'classID': widget.classID,
+      'synced': 0,
+      'user_latitude': position?.latitude.toString() ?? '0',
+      'user_longitude': position?.longitude.toString() ?? '0',
+      'user_accuracy': position?.accuracy.toString() ?? '0',
+    };
+    if (_isConnected) {
+      try {
+        await syncSingleClockOut(attendance);
+      } catch (e) {
+        debugPrint(
+          '[$_gendacTag] Server sync of biometric clock-out failed: $e',
+        );
+      }
+    }
+
+    if (mounted) {
+      setState(() => clockOutTimes[learnerId] = clockOutTime);
+    }
+    _showGendacSuccess(
+      'Biometric clock-out recorded for ${_learnerName(learner)} $clockOutTime',
+    );
+  }
+
+  void _showGendacInfo(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.blue),
+    );
+  }
+
+  void _showGendacSuccess(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.green),
+    );
+  }
+
+  void _showGendacError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: Colors.red,
+        duration: const Duration(seconds: 5),
+      ),
+    );
   }
 
   // Manual connectivity refresh
   Future<void> _refreshConnectivityStatus() async {
     try {
       final connectivityResult = await Connectivity().checkConnectivity();
-      final isConnected = connectivityResult.isNotEmpty &&
-          connectivityResult.first != ConnectivityResult.none;
+      final isConnected = !connectivityResult.contains(ConnectivityResult.none);
       if (mounted) {
         setState(() {
           _isConnected = isConnected;
@@ -443,10 +846,11 @@ class _ClockInPageState extends State<ClockInPage>
 
         // Connectivity status tracked silently - no distracting messages
         debugPrint(
-            '[CONNECTIVITY] Connection status: ${isConnected ? "Online" : "Offline"}');
+          '[CONNECTIVITY] Connection status: ${isConnected ? "Online" : "Offline"}',
+        );
       }
     } catch (e) {
-      print('Error refreshing connectivity status: $e');
+      debugPrint('Error refreshing connectivity status: $e');
       if (mounted) {
         setState(() {
           _isConnected = false;
@@ -457,43 +861,46 @@ class _ClockInPageState extends State<ClockInPage>
 
   void _setupConnectivityListener() {
     _connectivitySubscription = Connectivity().onConnectivityChanged.listen(
-        (List<ConnectivityResult> results) async {
-      final result =
-          results.isNotEmpty ? results.first : ConnectivityResult.none;
-      final isConnected = result != ConnectivityResult.none;
-      final wasOffline = !_isConnected;
+      (List<ConnectivityResult> result) async {
+        final isConnected = !result.contains(ConnectivityResult.none);
+        final wasOffline = !_isConnected;
 
-      debugPrint(
-          '[CONNECTIVITY] Status changed: $result, isConnected: $isConnected');
+        debugPrint(
+          '[CONNECTIVITY] Status changed: $result, isConnected: $isConnected',
+        );
 
-      if (mounted) {
-        setState(() {
-          _isConnected = isConnected;
-        });
+        if (mounted) {
+          setState(() {
+            _isConnected = isConnected;
+          });
 
-        if (isConnected && wasOffline) {
-          debugPrint(
-              '[CONNECTIVITY] Internet available - syncing offline records from previous days');
-          // CRITICAL FIX: When coming back online, sync ALL offline records (including previous days)
-          // This ensures previous day's records are uploaded before allowing new clock-ins
-          await _syncOfflineClockIns(showMessages: false);
-          debugPrint('[CONNECTIVITY] Offline records sync completed');
-        } else if (isConnected) {
-          debugPrint('[CONNECTIVITY] Internet available');
-        } else {
-          debugPrint(
-              '[CONNECTIVITY] Internet connection lost - switching to offline mode');
-          // No UI notification - tracked silently to avoid distraction
+          if (isConnected && wasOffline) {
+            debugPrint(
+              '[CONNECTIVITY] Internet available - syncing offline records from previous days',
+            );
+            // CRITICAL FIX: When coming back online, sync ALL offline records (including previous days)
+            // This ensures previous day's records are uploaded before allowing new clock-ins
+            await _syncOfflineClockIns(showMessages: false);
+            debugPrint('[CONNECTIVITY] Offline records sync completed');
+          } else if (isConnected) {
+            debugPrint('[CONNECTIVITY] Internet available');
+          } else {
+            debugPrint(
+              '[CONNECTIVITY] Internet connection lost - switching to offline mode',
+            );
+            // No UI notification - tracked silently to avoid distraction
+          }
         }
-      }
-    }, onError: (error) {
-      debugPrint('[CONNECTIVITY] Error in connectivity listener: $error');
-      if (mounted) {
-        setState(() {
-          _isConnected = false;
-        });
-      }
-    });
+      },
+      onError: (error) {
+        debugPrint('[CONNECTIVITY] Error in connectivity listener: $error');
+        if (mounted) {
+          setState(() {
+            _isConnected = false;
+          });
+        }
+      },
+    );
   }
 
   // Set up periodic auto-sync (every 3 minutes) with database coordination
@@ -503,7 +910,8 @@ class _ClockInPageState extends State<ClockInPage>
 
       // Check if enough time has passed since last sync to prevent conflicts
       if (!_dbCoordinator.shouldAllowSync(
-          minInterval: const Duration(minutes: 2))) {
+        minInterval: const Duration(minutes: 2),
+      )) {
         debugPrint('[AUTO_SYNC] ⏭️ Skipping sync - too soon since last sync');
         return;
       }
@@ -533,7 +941,8 @@ class _ClockInPageState extends State<ClockInPage>
     });
 
     debugPrint(
-        '[AUTO_SYNC] ⏰ Periodic auto-sync enabled (every 3 minutes) with coordination');
+      '[AUTO_SYNC] ⏰ Periodic auto-sync enabled (every 3 minutes) with coordination',
+    );
   }
 
   Future<void> _initializeSensor() async {
@@ -547,7 +956,9 @@ class _ClockInPageState extends State<ClockInPage>
     try {
       // Cancel any ongoing operations to free up the sensor
       await _fingerprintService.cancelEnrollment().catchError((e) {
-        print('[INIT] Cancel enrollment error (expected on first run): $e');
+        debugPrint(
+          '[INIT] Cancel enrollment error (expected on first run): $e',
+        );
       });
 
       await Future.delayed(const Duration(milliseconds: 500));
@@ -564,7 +975,9 @@ class _ClockInPageState extends State<ClockInPage>
 
       if (!isConnected) {
         FingerprintErrorHandler.showError(
-            context, 'Scanner not connected. Please check USB connection.');
+          context,
+          'Scanner not connected. Please check USB connection.',
+        );
       }
     } catch (e) {
       if (!mounted) return;
@@ -574,13 +987,16 @@ class _ClockInPageState extends State<ClockInPage>
         _isInitializing = false;
       });
       FingerprintErrorHandler.showError(
-          context, 'Scanner initialization failed: $e');
+        context,
+        'Scanner initialization failed: $e',
+      );
     }
   }
 
   void _setupStreams() {
-    _enrollStatusSubscription =
-        _fingerprintService.enrollStatusStream.listen((status) {
+    _enrollStatusSubscription = _fingerprintService.enrollStatusStream.listen((
+      status,
+    ) {
       if (mounted) {
         setState(() {
           _statusMessage = status;
@@ -600,7 +1016,8 @@ class _ClockInPageState extends State<ClockInPage>
             _hideProgressDialog();
             if (_currentLearnerIdForClocking != null) {
               setState(
-                  () => _isClockingIn[_currentLearnerIdForClocking!] = false);
+                () => _isClockingIn[_currentLearnerIdForClocking!] = false,
+              );
             }
             FingerprintErrorHandler.showError(context, status);
             // Only reset sensor on real error, not after every operation
@@ -610,7 +1027,9 @@ class _ClockInPageState extends State<ClockInPage>
     });
 
     _enrollSuccessSubscription =
-        _fingerprintService.enrollSuccessStream.listen((capturedData) async {
+        _fingerprintService.enrollSuccessStream.listen((
+      capturedData,
+    ) async {
       debugPrint('[CLOCK_IN] enrollSuccessStream received: $capturedData');
 
       // CRITICAL FIX #1: Ignore fingerprints if no learner is actively clocking
@@ -618,7 +1037,8 @@ class _ClockInPageState extends State<ClockInPage>
           _currentLearnerIdForClocking == null ||
           _currentClockingAction == null) {
         debugPrint(
-            '[CLOCK_IN] ❌ IGNORED: No active clocking session. CurrentLearner=$_currentLearnerIdForClocking, Action=$_currentClockingAction');
+          '[CLOCK_IN] ❌ IGNORED: No active clocking session. CurrentLearner=$_currentLearnerIdForClocking, Action=$_currentClockingAction',
+        );
         return;
       }
 
@@ -634,18 +1054,21 @@ class _ClockInPageState extends State<ClockInPage>
       _currentClockingAction = null;
 
       debugPrint(
-          '[CLOCK_IN] Processing fingerprint for learner: $learnerId, action: $action');
+        '[CLOCK_IN] Processing fingerprint for learner: $learnerId, action: $action',
+      );
 
       // CRITICAL FIX #4: Verify this learner is still in the clocking process
       if (!_isClockingIn.containsKey(learnerId) ||
           _isClockingIn[learnerId] != true) {
         debugPrint(
-            '[CLOCK_IN] ❌ SAFETY CHECK FAILED: Learner $learnerId is no longer in clocking process');
+          '[CLOCK_IN] ❌ SAFETY CHECK FAILED: Learner $learnerId is no longer in clocking process',
+        );
         return;
       }
 
       debugPrint(
-          '[CLOCK_IN] Scanned template length: ${scannedTemplate?.length}');
+        '[CLOCK_IN] Scanned template length: ${scannedTemplate?.length}',
+      );
 
       if (scannedTemplate == null) {
         if (!mounted) return;
@@ -659,54 +1082,67 @@ class _ClockInPageState extends State<ClockInPage>
         if (learnerIdInt == null) {
           debugPrint('[CLOCK_IN] Error: Invalid learner ID: $learnerId');
           FingerprintErrorHandler.showError(
-              context, 'Invalid learner ID: $learnerId');
+            context,
+            'Invalid learner ID: $learnerId',
+          );
           return;
         }
 
         // Get ALL templates for this learner to check scanner-specific columns
-        final templates = await DatabaseHelper().getAllTemplates(learnerIdInt);
+        await DatabaseHelper().getAllTemplates(learnerIdInt);
 
         String? leftTemplate;
         String? rightTemplate;
 
         // Use the appropriate scanner templates based on the scanner type
         // Use the old getFingerprints method which returns the best available templates
-        final storedTemplates =
-            await DatabaseHelper().getFingerprints(learnerIdInt);
+        final storedTemplates = await DatabaseHelper().getFingerprints(
+          learnerIdInt,
+        );
         leftTemplate = storedTemplates['left'];
         rightTemplate = storedTemplates['right'];
 
         debugPrint('[CLOCK_IN] Using available templates');
         debugPrint('[CLOCK_IN] Left template length: ${leftTemplate?.length}');
         debugPrint(
-            '[CLOCK_IN] Right template length: ${rightTemplate?.length}');
+          '[CLOCK_IN] Right template length: ${rightTemplate?.length}',
+        );
         debugPrint(
-            '[CLOCK_IN] Left template exists: ${leftTemplate != null && leftTemplate.isNotEmpty}');
+          '[CLOCK_IN] Left template exists: ${leftTemplate != null && leftTemplate.isNotEmpty}',
+        );
         debugPrint(
-            '[CLOCK_IN] Right template exists: ${rightTemplate != null && rightTemplate.isNotEmpty}');
+          '[CLOCK_IN] Right template exists: ${rightTemplate != null && rightTemplate.isNotEmpty}',
+        );
 
         // Check if any fingerprints exist for this learner for the specific scanner
         if ((leftTemplate == null || leftTemplate.isEmpty) &&
             (rightTemplate == null || rightTemplate.isEmpty)) {
           debugPrint('[CLOCK_IN] No fingerprints found for learner $learnerId');
           if (!mounted) return;
-          FingerprintErrorHandler.showError(context,
-              'No fingerprints enrolled for this learner. Please enroll fingerprints first.');
+          FingerprintErrorHandler.showError(
+            context,
+            'No fingerprints enrolled for this learner. Please enroll fingerprints first.',
+          );
           return;
         }
 
         bool match = false;
         debugPrint(
-            '[CLOCK_IN] ========== FINGERPRINT MATCHING STARTED ==========');
+          '[CLOCK_IN] ========== FINGERPRINT MATCHING STARTED ==========',
+        );
         debugPrint('[CLOCK_IN] Learner ID: $learnerId');
         debugPrint(
-            '[CLOCK_IN] Scanned template size: ${scannedTemplate.length} bytes');
+          '[CLOCK_IN] Scanned template size: ${scannedTemplate.length} bytes',
+        );
 
         if (leftTemplate != null && leftTemplate.isNotEmpty) {
           debugPrint(
-              '[CLOCK_IN] Attempting match with LEFT template (size: ${leftTemplate.length} bytes)...');
+            '[CLOCK_IN] Attempting match with LEFT template (size: ${leftTemplate.length} bytes)...',
+          );
           match = await _fingerprintService.matchTemplates(
-              leftTemplate, scannedTemplate);
+            leftTemplate,
+            scannedTemplate,
+          );
           debugPrint('[CLOCK_IN] LEFT template match result: $match');
         } else {
           debugPrint('[CLOCK_IN] No left template available for matching');
@@ -714,34 +1150,41 @@ class _ClockInPageState extends State<ClockInPage>
 
         if (!match && rightTemplate != null && rightTemplate.isNotEmpty) {
           debugPrint(
-              '[CLOCK_IN] Attempting match with RIGHT template (size: ${rightTemplate.length} bytes)...');
+            '[CLOCK_IN] Attempting match with RIGHT template (size: ${rightTemplate.length} bytes)...',
+          );
           match = await _fingerprintService.matchTemplates(
-              rightTemplate, scannedTemplate);
+            rightTemplate,
+            scannedTemplate,
+          );
           debugPrint('[CLOCK_IN] RIGHT template match result: $match');
         } else if (!match) {
           debugPrint('[CLOCK_IN] No right template available for matching');
         }
 
         debugPrint(
-            '[CLOCK_IN] ========== FINAL MATCH RESULT: $match ==========');
+          '[CLOCK_IN] ========== FINAL MATCH RESULT: $match ==========',
+        );
 
         if (match) {
           debugPrint(
-              '[CLOCK_IN] ✅ FINGERPRINT MATCH CONFIRMED for Learner $learnerId');
+            '[CLOCK_IN] ✅ FINGERPRINT MATCH CONFIRMED for Learner $learnerId',
+          );
           if (action == 'in') {
             // GEOFENCING CHECK: Verify user is within 50 meters before allowing clock-in
-            print('[CLOCK_IN] Fingerprint matched - checking geofence...');
+            debugPrint('[CLOCK_IN] Fingerprint matched - checking geofence...');
             bool withinRadius = await _checkLocationAndRadius();
 
             if (!withinRadius) {
-              print(
-                  '[CLOCK_IN] ❌ Geofence check failed - user not within 50 meters');
+              debugPrint(
+                '[CLOCK_IN] ❌ Geofence check failed - user not within 50 meters',
+              );
               setState(() => _isClockingIn[learnerId] = false);
               return;
             }
 
-            print(
-                '[CLOCK_IN] ✅ Geofence check passed - proceeding with clock-in');
+            debugPrint(
+              '[CLOCK_IN] ✅ Geofence check passed - proceeding with clock-in',
+            );
 
             final now = _getCurrentTimeString();
             final date = _getCurrentDateString();
@@ -752,11 +1195,14 @@ class _ClockInPageState extends State<ClockInPage>
             if (existingAttendance != null &&
                 existingAttendance['clock_in_time'] != null &&
                 existingAttendance['clock_in_time'].toString().isNotEmpty) {
-              print(
-                  '[CLOCK_IN] ❌ Learner $learnerId already clocked in today at ${existingAttendance['clock_in_time']}');
+              debugPrint(
+                '[CLOCK_IN] ❌ Learner $learnerId already clocked in today at ${existingAttendance['clock_in_time']}',
+              );
               if (!mounted) return;
-              FingerprintErrorHandler.showInfo(context,
-                  'Already clocked in today at ${existingAttendance['clock_in_time']}');
+              FingerprintErrorHandler.showInfo(
+                context,
+                'Already clocked in today at ${existingAttendance['clock_in_time']}',
+              );
               setState(() => _isClockingIn[learnerId] = false);
               return;
             }
@@ -765,18 +1211,22 @@ class _ClockInPageState extends State<ClockInPage>
             Position? position;
             try {
               position = await Geolocator.getCurrentPosition(
-                desiredAccuracy: LocationAccuracy.high,
-                timeLimit: const Duration(seconds: 20), // Increased timeout
+                locationSettings: const LocationSettings(
+                  accuracy: LocationAccuracy.high,
+                  timeLimit: Duration(seconds: 20), // Increased timeout
+                ),
               );
             } catch (e) {
-              print('[CLOCK_IN] High accuracy failed, trying cached: $e');
+              debugPrint('[CLOCK_IN] High accuracy failed, trying cached: $e');
               position = await Geolocator.getLastKnownPosition();
               if (position != null) {
                 final age = DateTime.now().difference(position.timestamp);
                 if (age.inMinutes > 5) {
                   position = await Geolocator.getCurrentPosition(
-                    desiredAccuracy: LocationAccuracy.medium,
-                    timeLimit: const Duration(seconds: 15),
+                    locationSettings: const LocationSettings(
+                      accuracy: LocationAccuracy.medium,
+                      timeLimit: Duration(seconds: 15),
+                    ),
                   );
                 }
               }
@@ -799,39 +1249,48 @@ class _ClockInPageState extends State<ClockInPage>
               'user_accuracy': position.accuracy.toString(),
             };
 
-            print('[CLOCK_IN] Starting sync for clock-in...');
-            print(
-                '[CLOCK_IN] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)');
+            debugPrint('[CLOCK_IN] Starting sync for clock-in...');
+            debugPrint(
+              '[CLOCK_IN] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)',
+            );
             ClockingLogger.instance.logClockInAttempt(
-                learnerId, 'Manual user action',
-                additionalData: attendance);
+              learnerId,
+              'Manual user action',
+              additionalData: attendance,
+            );
 
             bool synced = false;
 
             // Check if online - if so, try immediate sync first
             final connectivityCheck = await _checkConnectivity();
-            print('[CLOCK_IN] Connectivity check result: $connectivityCheck');
-            print('[CLOCK_IN] _isConnected state: $_isConnected');
+            debugPrint(
+              '[CLOCK_IN] Connectivity check result: $connectivityCheck',
+            );
+            debugPrint('[CLOCK_IN] _isConnected state: $_isConnected');
 
             if (connectivityCheck) {
-              print(
-                  '[CLOCK_IN] ========== ONLINE MODE - SYNCING TO SERVER ==========');
+              debugPrint(
+                '[CLOCK_IN] ========== ONLINE MODE - SYNCING TO SERVER ==========',
+              );
               try {
                 synced = await syncSingleClockIn(attendance);
-                print('[CLOCK_IN] ========== SYNC RESULT: $synced ==========');
+                debugPrint(
+                  '[CLOCK_IN] ========== SYNC RESULT: $synced ==========',
+                );
               } catch (e) {
-                print('[CLOCK_IN] ========== SYNC FAILED: $e ==========');
+                debugPrint('[CLOCK_IN] ========== SYNC FAILED: $e ==========');
                 synced = false;
               }
             } else {
-              print(
-                  '[CLOCK_IN] ========== OFFLINE MODE - WILL SYNC LATER ==========');
+              debugPrint(
+                '[CLOCK_IN] ========== OFFLINE MODE - WILL SYNC LATER ==========',
+              );
               synced = false;
             }
 
             // If immediate sync failed or offline, use queue as fallback
             if (!synced) {
-              print('[CLOCK_IN] Using queue fallback for sync...');
+              debugPrint('[CLOCK_IN] Using queue fallback for sync...');
               final completer = Completer<bool>();
               await _addToRequestQueue({
                 'type': 'clock_in',
@@ -841,13 +1300,13 @@ class _ClockInPageState extends State<ClockInPage>
               });
 
               synced = await completer.future;
-              print('[CLOCK_IN] Queue sync result: $synced');
+              debugPrint('[CLOCK_IN] Queue sync result: $synced');
             }
 
-            print('[CLOCK_IN] Final sync result: $synced');
+            debugPrint('[CLOCK_IN] Final sync result: $synced');
 
             // ALWAYS save to local database first (same as facilitator logic)
-            print('[CLOCK_IN] Step 1: Saving to local database...');
+            debugPrint('[CLOCK_IN] Step 1: Saving to local database...');
             final dbData = {
               'LearnerID': learnerId,
               'clock_in_time': now,
@@ -858,26 +1317,32 @@ class _ClockInPageState extends State<ClockInPage>
                   synced ? 1 : 0, // Mark as synced if server sync succeeded
             };
             await DatabaseHelper().insertClocking(dbData);
-            print(
-                '[CLOCK_IN] ✅ Saved to local database with synced=${synced ? 1 : 0}');
+            debugPrint(
+              '[CLOCK_IN] ✅ Saved to local database with synced=${synced ? 1 : 0}',
+            );
 
             // Start monitoring service for this learner
             initMonitoring(int.parse(learnerId));
 
             if (!mounted) return;
-            
+
             // Show appropriate message
             if (synced) {
-              print('[CLOCK_IN] ✅ Clock-in synced to server successfully');
+              debugPrint('[CLOCK_IN] ✅ Clock-in synced to server successfully');
               FingerprintErrorHandler.showSuccess(
-                  context, 'Clock-in synced to server!',
-                  duration: const Duration(seconds: 2));
+                context,
+                'Clock-in synced to server!',
+                duration: const Duration(seconds: 2),
+              );
             } else {
-              print(
-                  '[CLOCK_IN] 📱 Clock-in saved locally (will sync when online)');
+              debugPrint(
+                '[CLOCK_IN] 📱 Clock-in saved locally (will sync when online)',
+              );
               FingerprintErrorHandler.showInfo(
-                  context, 'Saved locally (will sync when online)',
-                  duration: const Duration(seconds: 2));
+                context,
+                'Saved locally (will sync when online)',
+                duration: const Duration(seconds: 2),
+              );
             }
 
             // Update UI immediately (DON'T wait for sync - update UI first!)
@@ -886,12 +1351,15 @@ class _ClockInPageState extends State<ClockInPage>
               _isClockingIn[learnerId] =
                   false; // Reset loading state immediately
             });
-            print(
-                '[CLOCK_IN] ✅ UI updated IMMEDIATELY with clock-in time: $now');
-            print(
-                '[CLOCK_IN] ✅ clockInTimes[$learnerId] = ${clockInTimes[learnerId]}');
-            print(
-                '[CLOCK_IN] ✅ clockOutTimes[$learnerId] = ${clockOutTimes[learnerId]}');
+            debugPrint(
+              '[CLOCK_IN] ✅ UI updated IMMEDIATELY with clock-in time: $now',
+            );
+            debugPrint(
+              '[CLOCK_IN] ✅ clockInTimes[$learnerId] = ${clockInTimes[learnerId]}',
+            );
+            debugPrint(
+              '[CLOCK_IN] ✅ clockOutTimes[$learnerId] = ${clockOutTimes[learnerId]}',
+            );
 
             // Show success message immediately
             if (mounted) {
@@ -911,7 +1379,9 @@ class _ClockInPageState extends State<ClockInPage>
                 existingAttendance['clock_in_time'] == null) {
               if (!mounted) return;
               FingerprintErrorHandler.showInfo(
-                  context, 'Cannot clock out. No prior clock-in found.');
+                context,
+                'Cannot clock out. No prior clock-in found.',
+              );
               setState(() => _isClockingIn[learnerId] = false);
             } else {
               // MONITORING CHECK: Verify if learner missed all 3 random monitoring attempts
@@ -919,28 +1389,35 @@ class _ClockInPageState extends State<ClockInPage>
                   await DatabaseHelper().hasMissedAllMonitoring(learnerId);
 
               if (missedMonitoring) {
-                print(
-                    '[CLOCK_OUT] ❌ Clock-out blocked: Learner $learnerId missed all monitoring attempts');
+                debugPrint(
+                  '[CLOCK_OUT] ❌ Clock-out blocked: Learner $learnerId missed all monitoring attempts',
+                );
                 if (!mounted) return;
-                FingerprintErrorHandler.showError(context,
-                    'You missed monitoring for the day. You cannot clock out. Next time make sure you are in the class full day.');
+                FingerprintErrorHandler.showError(
+                  context,
+                  'You missed monitoring for the day. You cannot clock out. Next time make sure you are in the class full day.',
+                );
                 setState(() => _isClockingIn[learnerId] = false);
                 return;
               }
 
               // GEOFENCING CHECK: Verify user is within 50 meters before allowing clock-out
-              print('[CLOCK_OUT] Fingerprint matched - checking geofence...');
+              debugPrint(
+                '[CLOCK_OUT] Fingerprint matched - checking geofence...',
+              );
               bool withinRadius = await _checkLocationAndRadius();
 
               if (!withinRadius) {
-                print(
-                    '[CLOCK_OUT] ❌ Geofence check failed - user not within 50 meters');
+                debugPrint(
+                  '[CLOCK_OUT] ❌ Geofence check failed - user not within 50 meters',
+                );
                 setState(() => _isClockingIn[learnerId] = false);
                 return;
               }
 
-              print(
-                  '[CLOCK_OUT] ✅ Geofence check passed - proceeding with clock-out');
+              debugPrint(
+                '[CLOCK_OUT] ✅ Geofence check passed - proceeding with clock-out',
+              );
 
               final now = _getCurrentTimeString();
               final clockInTime =
@@ -951,18 +1428,24 @@ class _ClockInPageState extends State<ClockInPage>
               Position? position;
               try {
                 position = await Geolocator.getCurrentPosition(
-                  desiredAccuracy: LocationAccuracy.high,
-                  timeLimit: const Duration(seconds: 20), // Increased timeout
+                  locationSettings: const LocationSettings(
+                    accuracy: LocationAccuracy.high,
+                    timeLimit: Duration(seconds: 20), // Increased timeout
+                  ),
                 );
               } catch (e) {
-                print('[CLOCK_OUT] High accuracy failed, trying cached: $e');
+                debugPrint(
+                  '[CLOCK_OUT] High accuracy failed, trying cached: $e',
+                );
                 position = await Geolocator.getLastKnownPosition();
                 if (position != null) {
                   final age = DateTime.now().difference(position.timestamp);
                   if (age.inMinutes > 5) {
                     position = await Geolocator.getCurrentPosition(
-                      desiredAccuracy: LocationAccuracy.medium,
-                      timeLimit: const Duration(seconds: 15),
+                      locationSettings: const LocationSettings(
+                        accuracy: LocationAccuracy.medium,
+                        timeLimit: Duration(seconds: 15),
+                      ),
                     );
                   }
                 }
@@ -987,28 +1470,30 @@ class _ClockInPageState extends State<ClockInPage>
               };
 
               // Try to sync to server first
-              print('[CLOCK_OUT] Starting sync for clock-out...');
-              print(
-                  '[CLOCK_OUT] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)');
+              debugPrint('[CLOCK_OUT] Starting sync for clock-out...');
+              debugPrint(
+                '[CLOCK_OUT] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)',
+              );
 
               bool synced = false;
 
               // Check if online - if so, try immediate sync first
               if (_isConnected) {
-                print(
-                    '[CLOCK_OUT] Online - attempting immediate server sync...');
+                debugPrint(
+                  '[CLOCK_OUT] Online - attempting immediate server sync...',
+                );
                 try {
                   synced = await syncSingleClockOut(attendance);
-                  print('[CLOCK_OUT] Immediate sync result: $synced');
+                  debugPrint('[CLOCK_OUT] Immediate sync result: $synced');
                 } catch (e) {
-                  print('[CLOCK_OUT] Immediate sync failed: $e');
+                  debugPrint('[CLOCK_OUT] Immediate sync failed: $e');
                   synced = false;
                 }
               }
 
               // If immediate sync failed or offline, use queue as fallback
               if (!synced) {
-                print('[CLOCK_OUT] Using queue fallback for sync...');
+                debugPrint('[CLOCK_OUT] Using queue fallback for sync...');
                 final completer = Completer<bool>();
                 await _addToRequestQueue({
                   'type': 'clock_out',
@@ -1018,14 +1503,15 @@ class _ClockInPageState extends State<ClockInPage>
                 });
 
                 synced = await completer.future;
-                print('[CLOCK_OUT] Queue sync result: $synced');
+                debugPrint('[CLOCK_OUT] Queue sync result: $synced');
               }
 
-              print('[CLOCK_OUT] Final sync result: $synced');
+              debugPrint('[CLOCK_OUT] Final sync result: $synced');
 
               if (synced) {
-                print(
-                    '[CLOCK_OUT] Sync SUCCESS - updating local DB with synced=1');
+                debugPrint(
+                  '[CLOCK_OUT] Sync SUCCESS - updating local DB with synced=1',
+                );
                 // Sync successful - update local database with synced=1
                 final updatedAttendance = {
                   'clock_out_time': now,
@@ -1033,14 +1519,19 @@ class _ClockInPageState extends State<ClockInPage>
                   'synced': 1, // Mark as synced
                 };
                 await DatabaseHelper().updateClocking(
-                    existingAttendance['clocking_id'], updatedAttendance);
+                  existingAttendance['clocking_id'],
+                  updatedAttendance,
+                );
                 if (!mounted) return;
                 if (!context.mounted) return;
                 FingerprintErrorHandler.showSuccess(
-                    context, 'Clock-out synced to server!');
+                  context,
+                  'Clock-out synced to server!',
+                );
               } else {
-                print(
-                    '[CLOCK_OUT] Sync FAILED - updating local DB with synced=0');
+                debugPrint(
+                  '[CLOCK_OUT] Sync FAILED - updating local DB with synced=0',
+                );
                 // Sync failed - update local database with synced=0 for later sync
                 final updatedAttendance = {
                   'clock_out_time': now,
@@ -1048,11 +1539,15 @@ class _ClockInPageState extends State<ClockInPage>
                   'synced': 0, // Mark as not synced
                 };
                 await DatabaseHelper().updateClocking(
-                    existingAttendance['clocking_id'], updatedAttendance);
+                  existingAttendance['clocking_id'],
+                  updatedAttendance,
+                );
                 if (!mounted) return;
                 if (!context.mounted) return;
                 FingerprintErrorHandler.showInfo(
-                    context, 'Clock-out saved locally (will sync when online)');
+                  context,
+                  'Clock-out saved locally (will sync when online)',
+                );
               }
 
               // Update UI immediately with clock-out time and contact time
@@ -1062,8 +1557,9 @@ class _ClockInPageState extends State<ClockInPage>
                 _isClockingIn[learnerId] =
                     false; // Reset loading state immediately
               });
-              print(
-                  '[CLOCK_OUT] ✅ UI updated IMMEDIATELY with clock-out time: $now, contact: $contactTime');
+              debugPrint(
+                '[CLOCK_OUT] ✅ UI updated IMMEDIATELY with clock-out time: $now, contact: $contactTime',
+              );
 
               // Show success message immediately
               if (mounted) {
@@ -1079,13 +1575,17 @@ class _ClockInPageState extends State<ClockInPage>
           }
         } else {
           debugPrint(
-              '[CLOCK_IN] ❌ NO FINGERPRINT MATCH FOUND for Learner $learnerId!');
+            '[CLOCK_IN] ❌ NO FINGERPRINT MATCH FOUND for Learner $learnerId!',
+          );
           debugPrint(
-              '[CLOCK_IN] ❌ This fingerprint does NOT belong to this learner');
+            '[CLOCK_IN] ❌ This fingerprint does NOT belong to this learner',
+          );
           debugPrint('[CLOCK_IN] ❌ CLOCKING DENIED - Fingerprint mismatch');
           if (!mounted) return;
-          FingerprintErrorHandler.showError(context,
-              'Fingerprint does NOT match this learner! Clocking denied.');
+          FingerprintErrorHandler.showError(
+            context,
+            'Fingerprint does NOT match this learner! Clocking denied.',
+          );
           setState(() => _isClockingIn[learnerId] = false);
         }
       } catch (e) {
@@ -1112,18 +1612,18 @@ class _ClockInPageState extends State<ClockInPage>
   //         enableAudio: false,
   //       );
   //       await _cameraController!.initialize();
-  //       print('Camera initialized: ${_cameras![_selectedCameraIndex].name}');
+  //       debugPrint('Camera initialized: ${_cameras![_selectedCameraIndex].name}');
   //       setState(() {
   //         _isCameraReady = true;
   //       });
   //     } else {
-  //       print('No cameras available');
+  //       debugPrint('No cameras available');
   //       ScaffoldMessenger.of(context).showSnackBar(
   //         const SnackBar(content: Text('No cameras available')),
   //       );
   //     }
   //   } catch (e) {
-  //     print('Camera initialization error: $e');
+  //     debugPrint('Camera initialization error: $e');
   //     ScaffoldMessenger.of(context).showSnackBar(
   //       SnackBar(content: Text('Failed to initialize camera: $e')),
   //     );
@@ -1171,11 +1671,23 @@ class _ClockInPageState extends State<ClockInPage>
 
       // If one has date and the other doesn't, align date parts to the one that has it
       if (inHasDate && !outHasDate) {
-        outTime = DateTime(inTime.year, inTime.month, inTime.day, outTime.hour,
-            outTime.minute, outTime.second);
+        outTime = DateTime(
+          inTime.year,
+          inTime.month,
+          inTime.day,
+          outTime.hour,
+          outTime.minute,
+          outTime.second,
+        );
       } else if (!inHasDate && outHasDate) {
-        inTime = DateTime(outTime.year, outTime.month, outTime.day, inTime.hour,
-            inTime.minute, inTime.second);
+        inTime = DateTime(
+          outTime.year,
+          outTime.month,
+          outTime.day,
+          inTime.hour,
+          inTime.minute,
+          inTime.second,
+        );
       }
 
       final duration = outTime.difference(inTime);
@@ -1191,7 +1703,7 @@ class _ClockInPageState extends State<ClockInPage>
 
   // Calculate working days in a month (excluding weekends AND holidays)
   int _getWorkingDaysInMonth(DateTime date) {
-    final firstDay = DateTime(date.year, date.month, 1);
+    // final firstDay = DateTime(date.year, date.month, 1);
     final lastDay = DateTime(date.year, date.month + 1, 0);
 
     // Get South African holidays for the year
@@ -1277,16 +1789,20 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   // Get clocking days count from server
-  Future<int> _getServerClockingDaysCount(String learnerId,
-      {bool includeToday = false}) async {
+  Future<int> _getServerClockingDaysCount(
+    String learnerId, {
+    bool includeToday = false,
+  }) async {
     try {
       final url = '${AppConfig.baseUrl}/get_clocking_days_count.php';
-      final uri = Uri.parse(url).replace(queryParameters: {
-        'learner_id': learnerId,
-        'include_today': includeToday.toString(),
-      });
+      final uri = Uri.parse(url).replace(
+        queryParameters: {
+          'learner_id': learnerId,
+          'include_today': includeToday.toString(),
+        },
+      );
 
-      print('[SERVER_COUNT] Requesting: $uri');
+      debugPrint('[SERVER_COUNT] Requesting: $uri');
 
       final response = await http.get(uri).timeout(const Duration(seconds: 10));
 
@@ -1294,29 +1810,31 @@ class _ClockInPageState extends State<ClockInPage>
         final data = json.decode(response.body);
         if (data['success'] == true) {
           final serverCount = data['data']['clocking_days'] as int? ?? 0;
-          print('[SERVER_COUNT] Server returned: $serverCount days');
+          debugPrint('[SERVER_COUNT] Server returned: $serverCount days');
           return serverCount;
         } else {
-          print('[SERVER_COUNT] Server error: ${data['error']}');
+          debugPrint('[SERVER_COUNT] Server error: ${data['error']}');
           return 0;
         }
       } else {
-        print('[SERVER_COUNT] HTTP error: ${response.statusCode}');
+        debugPrint('[SERVER_COUNT] HTTP error: ${response.statusCode}');
         return 0;
       }
     } catch (e) {
-      print('[SERVER_COUNT] Exception: $e');
+      debugPrint('[SERVER_COUNT] Exception: $e');
       return 0;
     }
   }
 
   // Get clocking days count from local database
-  Future<int> _getLocalClockingDaysCount(String learnerId,
-      {bool includeToday = false}) async {
+  Future<int> _getLocalClockingDaysCount(
+    String learnerId, {
+    bool includeToday = false,
+  }) async {
     try {
-      final now = DateTime.now()
-          .toUtc()
-          .add(const Duration(hours: 2)); // South African time
+      final now = DateTime.now().toUtc().add(
+            const Duration(hours: 2),
+          ); // South African time
       final firstDayOfMonth = DateTime(now.year, now.month, 1);
       final lastDayOfMonth =
           includeToday ? now : DateTime(now.year, now.month, now.day - 1);
@@ -1324,7 +1842,8 @@ class _ClockInPageState extends State<ClockInPage>
       final dbHelper = DatabaseHelper();
       final db = await dbHelper.database;
 
-      final result = await db.rawQuery('''
+      final result = await db.rawQuery(
+        '''
         SELECT COUNT(DISTINCT clock_date) as count
         FROM learner_clocking 
         WHERE LearnerID = ? 
@@ -1332,53 +1851,63 @@ class _ClockInPageState extends State<ClockInPage>
         AND clock_in_time != ''
         AND clock_date >= ? 
         AND clock_date <= ?
-      ''', [
-        learnerId,
-        DateFormat('yyyy-MM-dd').format(firstDayOfMonth),
-        DateFormat('yyyy-MM-dd').format(lastDayOfMonth),
-      ]);
+      ''',
+        [
+          learnerId,
+          DateFormat('yyyy-MM-dd').format(firstDayOfMonth),
+          DateFormat('yyyy-MM-dd').format(lastDayOfMonth),
+        ],
+      );
 
       final localCount =
           result.isNotEmpty ? (result.first['count'] as int? ?? 0) : 0;
-      print('[LOCAL_COUNT] Local database returned: $localCount days');
+      debugPrint('[LOCAL_COUNT] Local database returned: $localCount days');
       return localCount;
     } catch (e) {
-      print('[LOCAL_COUNT] Error getting local clocking days count: $e');
+      debugPrint('[LOCAL_COUNT] Error getting local clocking days count: $e');
       return 0;
     }
   }
 
   // Enhanced clocking days count that combines local and server data
-  Future<Map<String, dynamic>> _getEnhancedClockingDaysCount(String learnerId,
-      {bool includeToday = false}) async {
-    print(
-        '[ENHANCED_COUNT] Getting clocking days for learner $learnerId (includeToday: $includeToday)');
+  Future<Map<String, dynamic>> _getEnhancedClockingDaysCount(
+    String learnerId, {
+    bool includeToday = false,
+  }) async {
+    debugPrint(
+      '[ENHANCED_COUNT] Getting clocking days for learner $learnerId (includeToday: $includeToday)',
+    );
 
     // Get local count (always available)
-    final localCount =
-        await _getLocalClockingDaysCount(learnerId, includeToday: includeToday);
+    final localCount = await _getLocalClockingDaysCount(
+      learnerId,
+      includeToday: includeToday,
+    );
 
     // Try to get server count if online
     int serverCount = 0;
     bool serverAvailable = false;
 
     if (_isConnected) {
-      print('[ENHANCED_COUNT] Online - fetching server count...');
-      serverCount = await _getServerClockingDaysCount(learnerId,
-          includeToday: includeToday);
+      debugPrint('[ENHANCED_COUNT] Online - fetching server count...');
+      serverCount = await _getServerClockingDaysCount(
+        learnerId,
+        includeToday: includeToday,
+      );
       serverAvailable = serverCount > 0 ||
           localCount ==
               0; // Consider server available if it returns data or if local is empty
     } else {
-      print('[ENHANCED_COUNT] Offline - using local count only');
+      debugPrint('[ENHANCED_COUNT] Offline - using local count only');
     }
 
     // Use the higher count (server data is more comprehensive)
     final finalCount =
         serverAvailable ? math.max(localCount, serverCount) : localCount;
 
-    print(
-        '[ENHANCED_COUNT] Final result - Local: $localCount, Server: $serverCount, Final: $finalCount');
+    debugPrint(
+      '[ENHANCED_COUNT] Final result - Local: $localCount, Server: $serverCount, Final: $finalCount',
+    );
 
     return {
       'count': finalCount,
@@ -1391,7 +1920,8 @@ class _ClockInPageState extends State<ClockInPage>
 
   // Get total attendance breakdown including manual and sick days from server API
   Future<Map<String, int>> _getTotalAttendanceBreakdown(
-      String learnerId) async {
+    String learnerId,
+  ) async {
     final now = DateTime.now();
     final monthStr = '${now.year}-${now.month.toString().padLeft(2, '0')}';
 
@@ -1407,7 +1937,9 @@ class _ClockInPageState extends State<ClockInPage>
       );
 
       if (learnerResult.isEmpty) {
-        print('[ATTENDANCE_BREAKDOWN] Learner not found in local database');
+        debugPrint(
+          '[ATTENDANCE_BREAKDOWN] Learner not found in local database',
+        );
         return _getFallbackAttendanceBreakdown(learnerId, monthStr);
       }
 
@@ -1418,9 +1950,10 @@ class _ClockInPageState extends State<ClockInPage>
         try {
           final timestamp = DateTime.now().millisecondsSinceEpoch;
           final url = Uri.parse(
-              '${AppConfig.getAttendanceUrl}?classID=$classID&month=$monthStr&learnerID=$learnerId&_t=$timestamp');
+            '${AppConfig.getAttendanceUrl}?classID=$classID&month=$monthStr&learnerID=$learnerId&_t=$timestamp',
+          );
 
-          print('[ATTENDANCE_BREAKDOWN] Fetching from API: $url');
+          debugPrint('[ATTENDANCE_BREAKDOWN] Fetching from API: $url');
 
           final response = await http.get(
             url,
@@ -1445,8 +1978,9 @@ class _ClockInPageState extends State<ClockInPage>
               final sickDays = learnerData['sick_note_days'] ?? 0;
               final totalDays = learnerData['total_days_attended'] ?? 0;
 
-              print(
-                  '[ATTENDANCE_BREAKDOWN] From API - Regular: $regularDays, Manual: $manualDays, Sick: $sickDays, Total: $totalDays');
+              debugPrint(
+                '[ATTENDANCE_BREAKDOWN] From API - Regular: $regularDays, Manual: $manualDays, Sick: $sickDays, Total: $totalDays',
+              );
 
               return {
                 'regular': regularDays is int
@@ -1465,38 +1999,38 @@ class _ClockInPageState extends State<ClockInPage>
             }
           }
         } catch (e) {
-          print('[ATTENDANCE_BREAKDOWN] API error: $e');
+          debugPrint('[ATTENDANCE_BREAKDOWN] API error: $e');
         }
       }
 
       // Fallback to local database if API fails or offline
       return _getFallbackAttendanceBreakdown(learnerId, monthStr);
     } catch (e) {
-      print('[ATTENDANCE_BREAKDOWN] Error: $e');
-      return {
-        'regular': 0,
-        'manual': 0,
-        'sick': 0,
-        'total': 0,
-      };
+      debugPrint('[ATTENDANCE_BREAKDOWN] Error: $e');
+      return {'regular': 0, 'manual': 0, 'sick': 0, 'total': 0};
     }
   }
 
   // Fallback method to get attendance from local database
   Future<Map<String, int>> _getFallbackAttendanceBreakdown(
-      String learnerId, String monthStr) async {
+    String learnerId,
+    String monthStr,
+  ) async {
     try {
       final db = await DatabaseHelper().database;
 
       // Get regular clocking days
-      final clockingResult = await db.rawQuery('''
+      final clockingResult = await db.rawQuery(
+        '''
         SELECT COUNT(DISTINCT DATE(clock_date)) as count
         FROM learner_clocking
         WHERE LearnerID = ?
         AND clock_date LIKE ?
         AND clock_in_time IS NOT NULL
         AND clock_out_time IS NOT NULL
-      ''', [learnerId, '$monthStr%']);
+      ''',
+        [learnerId, '$monthStr%'],
+      );
 
       final regularDays = clockingResult.isNotEmpty
           ? (clockingResult.first['count'] as int?) ?? 0
@@ -1513,8 +2047,9 @@ class _ClockInPageState extends State<ClockInPage>
 
       final totalDays = regularDays + manualDays + sickDays;
 
-      print(
-          '[ATTENDANCE_BREAKDOWN] From Local DB - Regular: $regularDays, Manual: $manualDays, Sick: $sickDays, Total: $totalDays');
+      debugPrint(
+        '[ATTENDANCE_BREAKDOWN] From Local DB - Regular: $regularDays, Manual: $manualDays, Sick: $sickDays, Total: $totalDays',
+      );
 
       return {
         'regular': regularDays,
@@ -1523,21 +2058,20 @@ class _ClockInPageState extends State<ClockInPage>
         'total': totalDays,
       };
     } catch (e) {
-      print('[ATTENDANCE_BREAKDOWN] Fallback error: $e');
-      return {
-        'regular': 0,
-        'manual': 0,
-        'sick': 0,
-        'total': 0,
-      };
+      debugPrint('[ATTENDANCE_BREAKDOWN] Fallback error: $e');
+      return {'regular': 0, 'manual': 0, 'sick': 0, 'total': 0};
     }
   }
 
   // Get clocking days count for a learner in the current month (backward compatibility)
-  Future<int> _getClockingDaysCount(String learnerId,
-      {bool includeToday = false}) async {
-    final result = await _getEnhancedClockingDaysCount(learnerId,
-        includeToday: includeToday);
+  Future<int> _getClockingDaysCount(
+    String learnerId, {
+    bool includeToday = false,
+  }) async {
+    final result = await _getEnhancedClockingDaysCount(
+      learnerId,
+      includeToday: includeToday,
+    );
     return result['count'] as int;
   }
 
@@ -1579,17 +2113,19 @@ class _ClockInPageState extends State<ClockInPage>
         idNumber = learnerData.first['IDNumber'].toString();
       }
     } catch (e) {
-      print('[CLOCK_IN_SUMMARY] Error fetching ID number: $e');
+      debugPrint('[CLOCK_IN_SUMMARY] Error fetching ID number: $e');
     }
 
     // Get enhanced clocking data
-    final clockingData = await _getEnhancedClockingDaysCount(learnerId,
-        includeToday: action == 'out');
+    final clockingData = await _getEnhancedClockingDaysCount(
+      learnerId,
+      includeToday: action == 'out',
+    );
     final clockingDays = clockingData['count'] as int;
-    final localCount = clockingData['local_count'] as int;
-    final serverCount = clockingData['server_count'] as int;
-    final serverAvailable = clockingData['server_available'] as bool;
-    final source = clockingData['source'] as String;
+    // final localCount = clockingData['local_count'] as int;
+    // final serverCount = clockingData['server_count'] as int;
+    // final serverAvailable = clockingData['server_available'] as bool;
+    // final source = clockingData['source'] as String;
 
     // Get attendance breakdown (regular, manual, sick)
     final attendanceBreakdown = await _getTotalAttendanceBreakdown(learnerId);
@@ -1659,10 +2195,7 @@ class _ClockInPageState extends State<ClockInPage>
                 children: [
                   const Text(
                     'Attendance:',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 18,
-                    ),
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                   ),
                   Text(
                     '$totalAttendedDays/$workingDays',
@@ -1717,7 +2250,9 @@ class _ClockInPageState extends State<ClockInPage>
 
   Future<bool> _checkLocationAndRadius() async {
     try {
-      print('[GEOFENCE] Acquiring secure GPS position (foreground stream)...');
+      debugPrint(
+        '[GEOFENCE] Acquiring secure GPS position (foreground stream)...',
+      );
       final secure = await SecureLocationService.getSecurePosition();
       final position = secure.position;
 
@@ -1726,7 +2261,8 @@ class _ClockInPageState extends State<ClockInPage>
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                  'Mock or emulator location detected. Use a real device with GPS.'),
+                'Mock or emulator location detected. Use a real device with GPS.',
+              ),
               backgroundColor: Colors.red,
             ),
           );
@@ -1734,9 +2270,10 @@ class _ClockInPageState extends State<ClockInPage>
         return false;
       }
 
-      print(
-          '[GEOFENCE] Current position: ${position.latitude}, ${position.longitude}');
-      print('[GEOFENCE] Accuracy: ${position.accuracy} meters');
+      debugPrint(
+        '[GEOFENCE] Current position: ${position.latitude}, ${position.longitude}',
+      );
+      debugPrint('[GEOFENCE] Accuracy: ${position.accuracy} meters');
 
       return await _isWithinSiteRadius(
         widget.classID,
@@ -1745,7 +2282,7 @@ class _ClockInPageState extends State<ClockInPage>
         position.accuracy,
       );
     } catch (e) {
-      print('[GEOFENCE] Error checking location: $e');
+      debugPrint('[GEOFENCE] Error checking location: $e');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -1758,17 +2295,23 @@ class _ClockInPageState extends State<ClockInPage>
     }
   }
 
-  Future<bool> _isWithinSiteRadius(String classID, double userLat,
-      double userLon, double userAccuracy) async {
+  Future<bool> _isWithinSiteRadius(
+    String classID,
+    double userLat,
+    double userLon,
+    double userAccuracy,
+  ) async {
     // Relaxed accuracy threshold - allow up to 60m like server
     if (userAccuracy > 60) {
-      print(
-          '[GEOFENCE] Geolocation accuracy too low: $userAccuracy meters (max 60m)');
+      debugPrint(
+        '[GEOFENCE] Geolocation accuracy too low: $userAccuracy meters (max 60m)',
+      );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-                'GPS accuracy too low (${userAccuracy.toStringAsFixed(0)}m). Please wait for better signal.'),
+              'GPS accuracy too low (${userAccuracy.toStringAsFixed(0)}m). Please wait for better signal.',
+            ),
             backgroundColor: Colors.orange,
           ),
         );
@@ -1782,10 +2325,11 @@ class _ClockInPageState extends State<ClockInPage>
 
       final classes = await db.query('class');
       final sites = await db.query('sites');
-      print('[GEOFENCE] Class table contents: $classes');
-      print('[GEOFENCE] Sites table contents: $sites');
-      print(
-          '[GEOFENCE] Querying coordinates for classID: $classID (type: ${classID.runtimeType})');
+      debugPrint('[GEOFENCE] Class table contents: $classes');
+      debugPrint('[GEOFENCE] Sites table contents: $sites');
+      debugPrint(
+        '[GEOFENCE] Querying coordinates for classID: $classID (type: ${classID.runtimeType})',
+      );
 
       final result = await db.rawQuery(
         'SELECT s.latitude, s.longitude FROM class c JOIN sites s ON c.siteID = s.siteID WHERE c.classID = ?',
@@ -1794,29 +2338,32 @@ class _ClockInPageState extends State<ClockInPage>
 
       if (result.isEmpty) {
         if (classes.isEmpty) {
-          print('[GEOFENCE] Class table is empty');
+          debugPrint('[GEOFENCE] Class table is empty');
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
-                  content: Text('No class data available in local database.')),
+                content: Text('No class data available in local database.'),
+              ),
             );
           }
         } else if (sites.isEmpty) {
-          print('[GEOFENCE] Sites table is empty');
+          debugPrint('[GEOFENCE] Sites table is empty');
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
-                  content: Text('No site data available in local database.')),
+                content: Text('No site data available in local database.'),
+              ),
             );
           }
         } else {
-          print(
-              '[GEOFENCE] No matching class or site found for classID: $classID');
+          debugPrint(
+            '[GEOFENCE] No matching class or site found for classID: $classID',
+          );
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                  content:
-                      Text('No site coordinates found for class $classID.')),
+                content: Text('No site coordinates found for class $classID.'),
+              ),
             );
           }
         }
@@ -1827,12 +2374,14 @@ class _ClockInPageState extends State<ClockInPage>
       final siteLon = double.tryParse(result.first['longitude'].toString());
 
       if (siteLat == null || siteLon == null) {
-        print(
-            '[GEOFENCE] Invalid site coordinates for classID: $classID, lat: ${result.first['latitude']}, lon: ${result.first['longitude']}');
+        debugPrint(
+          '[GEOFENCE] Invalid site coordinates for classID: $classID, lat: ${result.first['latitude']}, lon: ${result.first['longitude']}',
+        );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-                content: Text('Invalid site coordinates in database.')),
+              content: Text('Invalid site coordinates in database.'),
+            ),
           );
         }
         return false;
@@ -1840,11 +2389,14 @@ class _ClockInPageState extends State<ClockInPage>
 
       final distance = _calculateDistance(userLat, userLon, siteLat, siteLon);
 
-      print(
-          '[GEOFENCE] Distance to site for classID $classID: ${distance.toStringAsFixed(2)} meters');
-      print('[GEOFENCE] Site coordinates: $siteLat, $siteLon');
-      print('[GEOFENCE] User coordinates: $userLat, $userLon');
-      print('[GEOFENCE] User accuracy: ${userAccuracy.toStringAsFixed(1)}m');
+      debugPrint(
+        '[GEOFENCE] Distance to site for classID $classID: ${distance.toStringAsFixed(2)} meters',
+      );
+      debugPrint('[GEOFENCE] Site coordinates: $siteLat, $siteLon');
+      debugPrint('[GEOFENCE] User coordinates: $userLat, $userLon');
+      debugPrint(
+        '[GEOFENCE] User accuracy: ${userAccuracy.toStringAsFixed(1)}m',
+      );
 
       // Dynamic geofence radius with 60m cap: min(50m + accuracy, 60m)
       final baseRadius = 50.0;
@@ -1854,19 +2406,24 @@ class _ClockInPageState extends State<ClockInPage>
           ? maxAllowedRadius
           : calculatedRadius;
 
-      print('[GEOFENCE] Base radius: ${baseRadius}m');
-      print('[GEOFENCE] GPS accuracy: ${userAccuracy.toStringAsFixed(1)}m');
-      print(
-          '[GEOFENCE] Calculated radius: ${calculatedRadius.toStringAsFixed(1)}m (${baseRadius}m + ${userAccuracy.toStringAsFixed(1)}m)');
-      print(
-          '[GEOFENCE] Effective radius: ${effectiveRadius.toStringAsFixed(1)}m (capped at ${maxAllowedRadius}m)');
+      debugPrint('[GEOFENCE] Base radius: ${baseRadius}m');
+      debugPrint(
+        '[GEOFENCE] GPS accuracy: ${userAccuracy.toStringAsFixed(1)}m',
+      );
+      debugPrint(
+        '[GEOFENCE] Calculated radius: ${calculatedRadius.toStringAsFixed(1)}m (${baseRadius}m + ${userAccuracy.toStringAsFixed(1)}m)',
+      );
+      debugPrint(
+        '[GEOFENCE] Effective radius: ${effectiveRadius.toStringAsFixed(1)}m (capped at ${maxAllowedRadius}m)',
+      );
 
       if (distance > effectiveRadius) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                  'You are ${distance.toStringAsFixed(0)}m away. Must be within ${effectiveRadius.toStringAsFixed(0)}m to clock in/out.'),
+                'You are ${distance.toStringAsFixed(0)}m away. Must be within ${effectiveRadius.toStringAsFixed(0)}m to clock in/out.',
+              ),
               backgroundColor: Colors.red,
               duration: const Duration(seconds: 4),
             ),
@@ -1875,16 +2432,18 @@ class _ClockInPageState extends State<ClockInPage>
         return false;
       }
 
-      print(
-          '[GEOFENCE] ✅ Within ${effectiveRadius.toStringAsFixed(1)}m radius - clocking allowed');
+      debugPrint(
+        '[GEOFENCE] ✅ Within ${effectiveRadius.toStringAsFixed(1)}m radius - clocking allowed',
+      );
       return true;
     } catch (e, stackTrace) {
-      print(
-          '[GEOFENCE] Error checking site radius for classID $classID: $e\nStack trace: $stackTrace');
+      debugPrint(
+        '[GEOFENCE] Error checking site radius for classID $classID: $e\nStack trace: $stackTrace',
+      );
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error checking location: $e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Error checking location: $e')));
       }
       return false;
     }
@@ -1921,18 +2480,20 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   /// Backup clock-in flow: ID check → signature → geofence → GPS → clock-in
-  Future<void> _backupClockInFlow(String learnerId,
-      {bool skipMandatoryChecks = false}) async {
+  Future<void> _backupClockInFlow(
+    String learnerId, {
+    bool skipMandatoryChecks = false,
+  }) async {
     // Only run mandatory checks if NOT already done
     if (!skipMandatoryChecks) {
-      print('[BACKUP_CLOCK_IN] Running mandatory checks...');
+      debugPrint('[BACKUP_CLOCK_IN] Running mandatory checks...');
       final profileIsComplete = await _ensureLearnerProfileComplete(learnerId);
       if (!profileIsComplete) {
         return;
       }
 
       try {
-        final strictBankOk = await _ensureLearnerBankDetailsComplete(
+        await _ensureLearnerBankDetailsComplete(
           learnerId,
           await _getLearnerForValidation(learnerId),
         );
@@ -1940,16 +2501,18 @@ class _ClockInPageState extends State<ClockInPage>
         debugPrint('[BACKUP_CLOCK_IN] Bank check error (ignored): $e');
       }
 
-      final documentsComplete =
-          await _ensureLearnerDocumentsComplete(learnerId);
+      final documentsComplete = await _ensureLearnerDocumentsComplete(
+        learnerId,
+      );
       if (!documentsComplete) {
         return;
       }
 
       await _showClockingDaysPopup(learnerId, 'in');
     } else {
-      print(
-          '[BACKUP_CLOCK_IN] Skipping mandatory checks (already done in main flow)');
+      debugPrint(
+        '[BACKUP_CLOCK_IN] Skipping mandatory checks (already done in main flow)',
+      );
     }
 
     setState(() {
@@ -1966,12 +2529,9 @@ class _ClockInPageState extends State<ClockInPage>
 
       if (!mounted) return;
       if (!context.mounted) return;
-      
+
       if (learner == null) {
-        FingerprintErrorHandler.showError(
-          context,
-          'Learner not found',
-        );
+        FingerprintErrorHandler.showError(context, 'Learner not found');
         setState(() {
           _isClockingIn[learnerId] = false;
           _currentLearnerIdForClocking = null;
@@ -2038,7 +2598,8 @@ class _ClockInPageState extends State<ClockInPage>
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(
                         content: Text(
-                            'ID number does not match. Cannot proceed with clock-in.'),
+                          'ID number does not match. Cannot proceed with clock-in.',
+                        ),
                         backgroundColor: Colors.red,
                         duration: Duration(seconds: 3),
                       ),
@@ -2057,7 +2618,7 @@ class _ClockInPageState extends State<ClockInPage>
       );
 
       if (idConfirmed != true) {
-        print('[BACKUP_CLOCK_IN] ID verification failed or cancelled');
+        debugPrint('[BACKUP_CLOCK_IN] ID verification failed or cancelled');
         setState(() {
           _isClockingIn[learnerId] = false;
           _currentLearnerIdForClocking = null;
@@ -2065,7 +2626,7 @@ class _ClockInPageState extends State<ClockInPage>
         return;
       }
 
-      print('[BACKUP_CLOCK_IN] ID verified successfully');
+      debugPrint('[BACKUP_CLOCK_IN] ID verified successfully');
 
       // Step 2: Signature capture
       final signatureController = SignatureController(
@@ -2141,7 +2702,7 @@ class _ClockInPageState extends State<ClockInPage>
       );
 
       if (signatureCaptured != true) {
-        print('[BACKUP_CLOCK_IN] Signature capture cancelled');
+        debugPrint('[BACKUP_CLOCK_IN] Signature capture cancelled');
         signatureController.dispose();
         setState(() {
           _isClockingIn[learnerId] = false;
@@ -2150,7 +2711,7 @@ class _ClockInPageState extends State<ClockInPage>
         return;
       }
 
-      print('[BACKUP_CLOCK_IN] Signature captured successfully');
+      debugPrint('[BACKUP_CLOCK_IN] Signature captured successfully');
 
       // Save signature to file (optional - for record keeping)
       String? signaturePath;
@@ -2164,7 +2725,7 @@ class _ClockInPageState extends State<ClockInPage>
               '${directory.path}/backup_signature_${learnerId}_$timestamp.png';
           final file = File(signaturePath);
           await file.writeAsBytes(signatureBytes);
-          print('[BACKUP_CLOCK_IN] Signature saved to: $signaturePath');
+          debugPrint('[BACKUP_CLOCK_IN] Signature saved to: $signaturePath');
         }
       } catch (e) {
         debugPrint('[BACKUP_CLOCK_IN] Failed to save signature file: $e');
@@ -2174,11 +2735,11 @@ class _ClockInPageState extends State<ClockInPage>
       }
 
       // Step 3 & 4: Geofence and GPS check
-      print('[BACKUP_CLOCK_IN] Checking GPS and geofence...');
+      debugPrint('[BACKUP_CLOCK_IN] Checking GPS and geofence...');
       final gpsOk = await _checkGeofenceAndGPS();
       if (!mounted) return;
       if (!gpsOk) {
-        print('[BACKUP_CLOCK_IN] GPS/geofence check failed');
+        debugPrint('[BACKUP_CLOCK_IN] GPS/geofence check failed');
         setState(() {
           _isClockingIn[learnerId] = false;
           _currentLearnerIdForClocking = null;
@@ -2186,22 +2747,26 @@ class _ClockInPageState extends State<ClockInPage>
         return;
       }
 
-      print('[BACKUP_CLOCK_IN] GPS/geofence check passed');
+      debugPrint('[BACKUP_CLOCK_IN] GPS/geofence check passed');
 
       // Step 5: Perform actual clock-in (same as fingerprint method)
       final now = _getCurrentTimeString();
       final date = _getCurrentDateString();
 
       // Check if already clocked in today
-      final existingAttendance =
-          await DatabaseHelper().getAttendanceForDay(learnerId, date);
+      final existingAttendance = await DatabaseHelper().getAttendanceForDay(
+        learnerId,
+        date,
+      );
       if (!mounted) return;
       if (!context.mounted) return;
       if (existingAttendance != null &&
           existingAttendance['clock_in_time'] != null &&
           existingAttendance['clock_in_time'].toString().isNotEmpty) {
-        FingerprintErrorHandler.showInfo(context,
-            'Already clocked in today at ${existingAttendance['clock_in_time']}');
+        FingerprintErrorHandler.showInfo(
+          context,
+          'Already clocked in today at ${existingAttendance['clock_in_time']}',
+        );
         setState(() {
           _isClockingIn[learnerId] = false;
           _currentLearnerIdForClocking = null;
@@ -2224,7 +2789,7 @@ class _ClockInPageState extends State<ClockInPage>
       bool synced = false;
       try {
         synced = await syncSingleClockIn(attendance);
-        print('[BACKUP_CLOCK_IN] Server sync result: $synced');
+        debugPrint('[BACKUP_CLOCK_IN] Server sync result: $synced');
       } catch (e) {
         debugPrint('[BACKUP_CLOCK_IN] Server sync failed: $e');
       }
@@ -2241,7 +2806,7 @@ class _ClockInPageState extends State<ClockInPage>
       };
 
       await DatabaseHelper().insertClocking(dbData);
-      print('[BACKUP_CLOCK_IN] Saved to local database');
+      debugPrint('[BACKUP_CLOCK_IN] Saved to local database');
 
       // Update UI
       if (mounted) {
@@ -2253,7 +2818,8 @@ class _ClockInPageState extends State<ClockInPage>
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-                '✓ Backup clock-in successful at $now${synced ? '' : ' (will sync later)'}'),
+              '✓ Backup clock-in successful at $now${synced ? '' : ' (will sync later)'}',
+            ),
             backgroundColor: Colors.green,
             duration: const Duration(seconds: 3),
           ),
@@ -2263,10 +2829,7 @@ class _ClockInPageState extends State<ClockInPage>
       debugPrint('[BACKUP_CLOCK_IN] Error: $e');
       if (!mounted) return;
       if (!context.mounted) return;
-      FingerprintErrorHandler.showError(
-        context,
-        'Backup clock-in failed: $e',
-      );
+      FingerprintErrorHandler.showError(context, 'Backup clock-in failed: $e');
     } finally {
       setState(() {
         _isClockingIn[learnerId] = false;
@@ -2322,8 +2885,10 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   /// Perform the actual clock-in operation
-  Future<void> _performClockIn(String learnerId,
-      {bool isBackup = false}) async {
+  Future<void> _performClockIn(
+    String learnerId, {
+    bool isBackup = false,
+  }) async {
     // TODO: Implement actual clock-in database operation
     // This should include:
     // - Saving to local database
@@ -2355,10 +2920,7 @@ class _ClockInPageState extends State<ClockInPage>
       );
 
       if (learner == null) {
-        FingerprintErrorHandler.showError(
-          context,
-          'Learner not found',
-        );
+        FingerprintErrorHandler.showError(context, 'Learner not found');
         setState(() {
           _isClockingIn[learnerId] = false;
           _currentLearnerIdForClocking = null;
@@ -2462,10 +3024,7 @@ class _ClockInPageState extends State<ClockInPage>
       debugPrint('[BACKUP_CLOCK_OUT] Error: $e');
       if (!mounted) return;
       if (!context.mounted) return;
-      FingerprintErrorHandler.showError(
-        context,
-        'Backup clock-out failed: $e',
-      );
+      FingerprintErrorHandler.showError(context, 'Backup clock-out failed: $e');
     } finally {
       setState(() {
         _isClockingIn[learnerId] = false;
@@ -2475,8 +3034,10 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   /// Perform the actual clock-out operation
-  Future<void> _performClockOut(String learnerId,
-      {bool isBackup = false}) async {
+  Future<void> _performClockOut(
+    String learnerId, {
+    bool isBackup = false,
+  }) async {
     // TODO: Implement actual clock-out database operation
     // This should include:
     // - Saving to local database
@@ -2524,12 +3085,12 @@ class _ClockInPageState extends State<ClockInPage>
 
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        print('[DETECT] Futronic attempt $attempt/$maxAttempts...');
+        debugPrint('[DETECT] Futronic attempt $attempt/$maxAttempts...');
         final isFutronicConnected =
             await _futronicService.isFutronicConnected();
 
         if (isFutronicConnected) {
-          print('[DETECT] ✅ Futronic detected on attempt $attempt!');
+          debugPrint('[DETECT] ✅ Futronic detected on attempt $attempt!');
           if (mounted) {
             setState(() {
               _isSensorConnected = true;
@@ -2543,14 +3104,14 @@ class _ClockInPageState extends State<ClockInPage>
           await Future.delayed(Duration(milliseconds: delays[attempt - 1]));
         }
       } catch (e) {
-        print('[DETECT] Futronic attempt $attempt failed: $e');
+        debugPrint('[DETECT] Futronic attempt $attempt failed: $e');
         if (attempt < maxAttempts) {
           await Future.delayed(const Duration(milliseconds: 1000));
         }
       }
     }
 
-    print('[DETECT] ❌ No Futronic scanner detected after all attempts');
+    debugPrint('[DETECT] ❌ No Futronic scanner detected after all attempts');
     return 'none';
   }
 
@@ -2559,9 +3120,10 @@ class _ClockInPageState extends State<ClockInPage>
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text(_isInitializing
-                ? 'Sensor is initializing...'
-                : 'Sensor not ready.')),
+          content: Text(
+            _isInitializing ? 'Sensor is initializing...' : 'Sensor not ready.',
+          ),
+        ),
       );
       return;
     }
@@ -2574,7 +3136,9 @@ class _ClockInPageState extends State<ClockInPage>
       // User cancelled or time is wrong - block clock-in
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Clock-in cancelled: Device time must be corrected first'),
+          content: Text(
+            'Clock-in cancelled: Device time must be corrected first',
+          ),
           backgroundColor: Colors.red,
           duration: Duration(seconds: 3),
         ),
@@ -2610,12 +3174,13 @@ class _ClockInPageState extends State<ClockInPage>
     }
 
     // CRASH FIX: Simplified bank completeness check
-    print('[CLOCK_IN] SIMPLIFIED: Checking bank details completeness...');
+    debugPrint('[CLOCK_IN] SIMPLIFIED: Checking bank details completeness...');
     try {
       // Check mounted state before proceeding
       if (!mounted) {
-        print(
-            '[CLOCK_IN] SIMPLIFIED: Widget not mounted - skipping bank check');
+        debugPrint(
+          '[CLOCK_IN] SIMPLIFIED: Widget not mounted - skipping bank check',
+        );
         return;
       }
 
@@ -2623,53 +3188,63 @@ class _ClockInPageState extends State<ClockInPage>
         learnerId,
         await _getLearnerForValidation(learnerId),
       );
-      print('[CLOCK_IN] SIMPLIFIED: Bank details check result: $strictBankOk');
+      debugPrint(
+        '[CLOCK_IN] SIMPLIFIED: Bank details check result: $strictBankOk',
+      );
 
       // CRASH FIX: Don't block flow based on bank check result
       // The bank details dialog will handle missing data if needed
-      print(
-          '[CLOCK_IN] SIMPLIFIED: Bank details check completed - continuing flow');
+      debugPrint(
+        '[CLOCK_IN] SIMPLIFIED: Bank details check completed - continuing flow',
+      );
     } catch (e) {
-      print('[CLOCK_IN] SIMPLIFIED: ERROR in bank details check (ignored): $e');
+      debugPrint(
+        '[CLOCK_IN] SIMPLIFIED: ERROR in bank details check (ignored): $e',
+      );
       // Continue with flow - don't let bank details check block clock-in
     }
 
-    print('[CLOCK_IN] Checking document completeness...');
+    debugPrint('[CLOCK_IN] Checking document completeness...');
     try {
-      final documentsComplete =
-          await _ensureLearnerDocumentsComplete(learnerId);
-      print('[CLOCK_IN] Documents check result: $documentsComplete');
+      final documentsComplete = await _ensureLearnerDocumentsComplete(
+        learnerId,
+      );
+      debugPrint('[CLOCK_IN] Documents check result: $documentsComplete');
 
       if (!documentsComplete) {
-        print('[CLOCK_IN] Documents incomplete - returning');
+        debugPrint('[CLOCK_IN] Documents incomplete - returning');
         return;
       }
     } catch (e) {
-      print('[CLOCK_IN] ERROR in documents check: $e');
-      print('[CLOCK_IN] Stack trace: ${StackTrace.current}');
+      debugPrint('[CLOCK_IN] ERROR in documents check: $e');
+      debugPrint('[CLOCK_IN] Stack trace: ${StackTrace.current}');
       return;
     }
 
     // Show clocking days popup before proceeding
-    print('[CLOCK_IN] Showing clocking days popup...');
+    debugPrint('[CLOCK_IN] Showing clocking days popup...');
     try {
       await _showClockingDaysPopup(learnerId, 'in');
-      print('[CLOCK_IN] Clocking days popup completed');
+      debugPrint('[CLOCK_IN] Clocking days popup completed');
     } catch (e) {
-      print('[CLOCK_IN] ERROR in clocking days popup: $e');
-      print('[CLOCK_IN] Stack trace: ${StackTrace.current}');
+      debugPrint('[CLOCK_IN] ERROR in clocking days popup: $e');
+      debugPrint('[CLOCK_IN] Stack trace: ${StackTrace.current}');
       return;
     }
 
     // ===== NOW CHECK SCANNER (AFTER ALL MANDATORY CHECKS) =====
-    print('[CLOCK_IN] All mandatory checks complete. Now detecting scanner...');
+    debugPrint(
+      '[CLOCK_IN] All mandatory checks complete. Now detecting scanner...',
+    );
     final scanner = await _detectScanner();
 
     if (!mounted) return;
     if (!context.mounted) return;
-    
+
     if (scanner == 'none') {
-      print('[CLOCK_IN] No scanner detected - showing backup method dialog');
+      debugPrint(
+        '[CLOCK_IN] No scanner detected - showing backup method dialog',
+      );
       final useBackup = await _showBackupMethodDialog();
       if (!mounted) return;
       if (!context.mounted) return;
@@ -2680,20 +3255,23 @@ class _ClockInPageState extends State<ClockInPage>
         return;
       } else {
         // User chose not to use backup method
-        print('[CLOCK_IN] User declined backup method');
+        debugPrint('[CLOCK_IN] User declined backup method');
         return;
       }
     }
 
     // Scanner present - continue with normal fingerprint flow
-    print(
-        '[CLOCK_IN] Scanner detected: $scanner - continuing with fingerprint verification');
+    debugPrint(
+      '[CLOCK_IN] Scanner detected: $scanner - continuing with fingerprint verification',
+    );
 
     final learnerIdInt = int.tryParse(learnerId);
     if (learnerIdInt == null) {
       if (!context.mounted) return;
       FingerprintErrorHandler.showError(
-          context, 'Invalid learner ID. Cannot proceed with clock-in.');
+        context,
+        'Invalid learner ID. Cannot proceed with clock-in.',
+      );
       return;
     }
     final templates = await DatabaseHelper().getAllTemplates(learnerIdInt);
@@ -2718,7 +3296,8 @@ class _ClockInPageState extends State<ClockInPage>
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-              'This learner\'s fingerprint is enrolled on ZKTeco. Please use the ZKTeco scanner or re-enroll on Futronic for this learner.'),
+            'This learner\'s fingerprint is enrolled on ZKTeco. Please use the ZKTeco scanner or re-enroll on Futronic for this learner.',
+          ),
           backgroundColor: Colors.orange,
         ),
       );
@@ -2731,7 +3310,8 @@ class _ClockInPageState extends State<ClockInPage>
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-              'This learner\'s fingerprint is enrolled on Futronic. Please use the Futronic scanner or re-enroll on ZKTeco for this learner.'),
+            'This learner\'s fingerprint is enrolled on Futronic. Please use the Futronic scanner or re-enroll on ZKTeco for this learner.',
+          ),
           backgroundColor: Colors.orange,
         ),
       );
@@ -2814,17 +3394,19 @@ class _ClockInPageState extends State<ClockInPage>
     if (scanner == 'futronic') {
       if (hasFutLeft && hasFutRight) {
         guidance = 'Place either thumb on Futronic scanner for clock-in...';
-      } else if (hasFutLeft)
+      } else if (hasFutLeft) {
         guidance = 'Place LEFT thumb on Futronic scanner for clock-in...';
-      else if (hasFutRight)
+      } else if (hasFutRight) {
         guidance = 'Place RIGHT thumb on Futronic scanner for clock-in...';
+      }
     } else if (scanner == 'zkteco') {
       if (hasZkLeft && hasZkRight) {
         guidance = 'Place either thumb on ZKTeco scanner for clock-in...';
-      } else if (hasZkLeft)
+      } else if (hasZkLeft) {
         guidance = 'Place LEFT thumb on ZKTeco scanner for clock-in...';
-      else if (hasZkRight)
+      } else if (hasZkRight) {
         guidance = 'Place RIGHT thumb on ZKTeco scanner for clock-in...';
+      }
     }
     _showProgressDialog(guidance);
 
@@ -2836,7 +3418,8 @@ class _ClockInPageState extends State<ClockInPage>
       } else if (scanner == 'futronic') {
         try {
           debugPrint(
-              '[CLOCK_IN] Attempting Futronic verification for learner $learnerId');
+            '[CLOCK_IN] Attempting Futronic verification for learner $learnerId',
+          );
           final leftTemplate = templates['futronic_left_template'];
           final rightTemplate = templates['futronic_right_template'];
           final hint = (leftTemplate != null && leftTemplate.isNotEmpty)
@@ -2893,7 +3476,8 @@ class _ClockInPageState extends State<ClockInPage>
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-                'No fingerprint scanner detected. Please connect a scanner.'),
+              'No fingerprint scanner detected. Please connect a scanner.',
+            ),
             backgroundColor: Colors.orange,
           ),
         );
@@ -2903,7 +3487,7 @@ class _ClockInPageState extends State<ClockInPage>
       _hideProgressDialog();
       if (match) {
         // GEOFENCING CHECK: Verify user is within 50 meters before allowing clock-in
-        print('[CLOCK_IN] Fingerprint matched - checking geofence...');
+        debugPrint('[CLOCK_IN] Fingerprint matched - checking geofence...');
         if (!mounted) return;
         if (!context.mounted) return;
         _showProgressDialog('Checking location...');
@@ -2912,8 +3496,9 @@ class _ClockInPageState extends State<ClockInPage>
         _hideProgressDialog();
 
         if (!withinRadius) {
-          print(
-              '[CLOCK_IN] ❌ Geofence check failed - user not within 50 meters');
+          debugPrint(
+            '[CLOCK_IN] ❌ Geofence check failed - user not within 50 meters',
+          );
           setState(() {
             _isClockingIn[learnerId] = false;
             _currentLearnerIdForClocking = null;
@@ -2922,7 +3507,9 @@ class _ClockInPageState extends State<ClockInPage>
           return;
         }
 
-        print('[CLOCK_IN] ✅ Geofence check passed - proceeding with clock-in');
+        debugPrint(
+          '[CLOCK_IN] ✅ Geofence check passed - proceeding with clock-in',
+        );
 
         final now = _getCurrentTimeString();
         final date = _getCurrentDateString();
@@ -2931,18 +3518,22 @@ class _ClockInPageState extends State<ClockInPage>
         Position? position;
         try {
           position = await Geolocator.getCurrentPosition(
-            desiredAccuracy: LocationAccuracy.high,
-            timeLimit: const Duration(seconds: 20), // Increased timeout
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              timeLimit: Duration(seconds: 20), // Increased timeout
+            ),
           );
         } catch (e) {
-          print('[CLOCK_IN] High accuracy failed, trying cached: $e');
+          debugPrint('[CLOCK_IN] High accuracy failed, trying cached: $e');
           position = await Geolocator.getLastKnownPosition();
           if (position != null) {
             final age = DateTime.now().difference(position.timestamp);
             if (age.inMinutes > 5) {
               position = await Geolocator.getCurrentPosition(
-                desiredAccuracy: LocationAccuracy.medium,
-                timeLimit: const Duration(seconds: 15),
+                locationSettings: const LocationSettings(
+                  accuracy: LocationAccuracy.medium,
+                  timeLimit: Duration(seconds: 15),
+                ),
               );
             }
           }
@@ -2965,27 +3556,28 @@ class _ClockInPageState extends State<ClockInPage>
           'user_accuracy': position.accuracy.toString(),
         };
 
-        print('[CLOCK_IN] Starting sync for clock-in...');
-        print(
-            '[CLOCK_IN] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)');
+        debugPrint('[CLOCK_IN] Starting sync for clock-in...');
+        debugPrint(
+          '[CLOCK_IN] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)',
+        );
 
         bool synced = false;
 
         // Check if online - if so, try immediate sync first
         if (_isConnected) {
-          print('[CLOCK_IN] Online - attempting immediate server sync...');
+          debugPrint('[CLOCK_IN] Online - attempting immediate server sync...');
           try {
             synced = await syncSingleClockIn(attendance);
-            print('[CLOCK_IN] Immediate sync result: $synced');
+            debugPrint('[CLOCK_IN] Immediate sync result: $synced');
           } catch (e) {
-            print('[CLOCK_IN] Immediate sync failed: $e');
+            debugPrint('[CLOCK_IN] Immediate sync failed: $e');
             synced = false;
           }
         }
 
         // If immediate sync failed or offline, use queue as fallback
         if (!synced) {
-          print('[CLOCK_IN] Using queue fallback for sync...');
+          debugPrint('[CLOCK_IN] Using queue fallback for sync...');
           final completer = Completer<bool>();
           await _addToRequestQueue({
             'type': 'clock_in',
@@ -2995,13 +3587,15 @@ class _ClockInPageState extends State<ClockInPage>
           });
 
           synced = await completer.future;
-          print('[CLOCK_IN] Queue sync result: $synced');
+          debugPrint('[CLOCK_IN] Queue sync result: $synced');
         }
 
-        print('[CLOCK_IN] Final sync result: $synced');
+        debugPrint('[CLOCK_IN] Final sync result: $synced');
 
         if (synced) {
-          print('[CLOCK_IN] Sync SUCCESS - saving to local DB with synced=1');
+          debugPrint(
+            '[CLOCK_IN] Sync SUCCESS - saving to local DB with synced=1',
+          );
           // Sync successful - save to local database with synced=1
           final dbData = {
             'LearnerID': learnerId,
@@ -3021,11 +3615,14 @@ class _ClockInPageState extends State<ClockInPage>
           if (!context.mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-                content: Text('Clock-in synced to server!'),
-                backgroundColor: Colors.blue),
+              content: Text('Clock-in synced to server!'),
+              backgroundColor: Colors.blue,
+            ),
           );
         } else {
-          print('[CLOCK_IN] Sync FAILED - saving to local DB with synced=0');
+          debugPrint(
+            '[CLOCK_IN] Sync FAILED - saving to local DB with synced=0',
+          );
           // Sync failed - save to local database with synced=0 for later sync
           final dbData = {
             'LearnerID': learnerId,
@@ -3045,8 +3642,9 @@ class _ClockInPageState extends State<ClockInPage>
           if (!context.mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-                content: Text('Clock-in saved locally (will sync when online)'),
-                backgroundColor: Colors.orange),
+              content: Text('Clock-in saved locally (will sync when online)'),
+              backgroundColor: Colors.orange,
+            ),
           );
         }
       } else {
@@ -3054,8 +3652,9 @@ class _ClockInPageState extends State<ClockInPage>
         if (!context.mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-              content: Text('Fingerprint does not match!'),
-              backgroundColor: Colors.red),
+            content: Text('Fingerprint does not match!'),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     } catch (e) {
@@ -3064,8 +3663,9 @@ class _ClockInPageState extends State<ClockInPage>
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text('Verification error: $e'),
-            backgroundColor: Colors.red),
+          content: Text('Verification error: $e'),
+          backgroundColor: Colors.red,
+        ),
       );
     } finally {
       setState(() {
@@ -3122,10 +3722,10 @@ class _ClockInPageState extends State<ClockInPage>
               const Text(
                 'This learner profile is incomplete. Please fill in missing fields and press Update Data before clock-in.',
               ),
-              if (missingFieldLabels.any((l) =>
-                  l == 'Province' ||
-                  l == 'District' ||
-                  l == 'Municipality')) ...[
+              if (missingFieldLabels.any(
+                (l) =>
+                    l == 'Province' || l == 'District' || l == 'Municipality',
+              )) ...[
                 const SizedBox(height: 8),
                 const Text(
                   'Province, District and Municipality must all be selected together.',
@@ -3180,8 +3780,9 @@ class _ClockInPageState extends State<ClockInPage>
     final refreshedLearner = await _getLearnerForValidation(learnerId);
     if (!mounted) return false;
     if (!context.mounted) return false;
-    final refreshedMissing =
-        learnerProfileMissingFieldLabels(refreshedLearner ?? {});
+    final refreshedMissing = learnerProfileMissingFieldLabels(
+      refreshedLearner ?? {},
+    );
 
     if (refreshedMissing.isNotEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -3196,58 +3797,72 @@ class _ClockInPageState extends State<ClockInPage>
       return false;
     }
 
-    print('[PROFILE_CHECK] SIMPLIFIED: Checking bank details completeness...');
+    debugPrint(
+      '[PROFILE_CHECK] SIMPLIFIED: Checking bank details completeness...',
+    );
     try {
       // CRASH FIX: Check mounted state before bank details check
       if (!mounted) {
-        print(
-            '[PROFILE_CHECK] SIMPLIFIED: Widget not mounted - skipping bank check');
+        debugPrint(
+          '[PROFILE_CHECK] SIMPLIFIED: Widget not mounted - skipping bank check',
+        );
         return true; // Return true to prevent blocking
       }
 
-      final bankComplete =
-          await _ensureLearnerBankDetailsComplete(learnerId, learner);
-      print(
-          '[PROFILE_CHECK] SIMPLIFIED: Bank details check result: $bankComplete');
+      final bankComplete = await _ensureLearnerBankDetailsComplete(
+        learnerId,
+        learner,
+      );
+      debugPrint(
+        '[PROFILE_CHECK] SIMPLIFIED: Bank details check result: $bankComplete',
+      );
 
       // CRASH FIX: Always return true from bank check to prevent blocking
       // The bank details save operation already worked, so don't block the flow
-      print(
-          '[PROFILE_CHECK] SIMPLIFIED: Bank details check completed - continuing flow');
+      debugPrint(
+        '[PROFILE_CHECK] SIMPLIFIED: Bank details check completed - continuing flow',
+      );
     } catch (e) {
-      print(
-          '[PROFILE_CHECK] SIMPLIFIED: ERROR in bank details check (ignored): $e');
+      debugPrint(
+        '[PROFILE_CHECK] SIMPLIFIED: ERROR in bank details check (ignored): $e',
+      );
       // Ignore errors and continue - bank details already saved successfully
     }
 
-    print('[PROFILE_CHECK] All checks passed - returning true');
+    debugPrint('[PROFILE_CHECK] All checks passed - returning true');
     return true;
   }
 
   Future<Map<String, dynamic>?> _getLearnerForValidation(
-      String learnerId) async {
+    String learnerId,
+  ) async {
     return fetchLearnerForClockInValidation(learnerId);
   }
 
   List<String> _getMissingRequiredProfileFieldLabels(
-      Map<String, dynamic> learner) {
-    print(
-        '[DEBUG clock_in_page] _getMissingRequiredProfileFieldLabels called with learner: $learner');
+    Map<String, dynamic> learner,
+  ) {
+    debugPrint(
+      '[DEBUG clock_in_page] _getMissingRequiredProfileFieldLabels called with learner: $learner',
+    );
     final missing = <String>[];
     for (final rule in _requiredProfileRules) {
       if (_isRuleMissing(learner, rule.keys)) {
-        print(
-            '[DEBUG clock_in_page] _getMissingRequiredProfileFieldLabels found missing rule: ${rule.label}');
+        debugPrint(
+          '[DEBUG clock_in_page] _getMissingRequiredProfileFieldLabels found missing rule: ${rule.label}',
+        );
         missing.add(rule.label);
       }
     }
-    print(
-        '[DEBUG clock_in_page] _getMissingRequiredProfileFieldLabels returning: $missing');
+    debugPrint(
+      '[DEBUG clock_in_page] _getMissingRequiredProfileFieldLabels returning: $missing',
+    );
     return missing;
   }
 
   List<String> _getMissingRequiredProfileFieldKeys(
-      Map<String, dynamic> learner) {
+    Map<String, dynamic> learner,
+  ) {
     final missingKeys = <String>[];
     for (final rule in _requiredProfileRules) {
       if (!_isRuleMissing(learner, rule.keys)) continue;
@@ -3258,17 +3873,19 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   bool _isRuleMissing(Map<String, dynamic> learner, List<String> keys) {
-    print(
-        '[DEBUG clock_in_page] _isRuleMissing checking keys: $keys against learner keys: ${learner.keys}');
+    debugPrint(
+      '[DEBUG clock_in_page] _isRuleMissing checking keys: $keys against learner keys: ${learner.keys}',
+    );
     for (final key in keys) {
       final value = learner[key];
-      print(
-          '[DEBUG clock_in_page] _isRuleMissing - checking key $key, value: $value, isMissingValue: ${isMissingValue(value)}');
+      debugPrint(
+        '[DEBUG clock_in_page] _isRuleMissing - checking key $key, value: $value, isMissingValue: ${isMissingValue(value)}',
+      );
       if (!isMissingValue(value)) {
         return false;
       }
     }
-    print('[DEBUG clock_in_page] _isRuleMissing - ALL keys missing!');
+    debugPrint('[DEBUG clock_in_page] _isRuleMissing - ALL keys missing!');
     return true;
   }
 
@@ -3293,79 +3910,97 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   Future<bool> _ensureLearnerBankDetailsComplete(
-      String learnerId, Map<String, dynamic>? learnerProfile) async {
+    String learnerId,
+    Map<String, dynamic>? learnerProfile,
+  ) async {
     try {
-      print(
-          '[BANK_CAPTURE] SIMPLIFIED: Checking bank details for learner: $learnerId');
-      print('[BANK_CAPTURE] SIMPLIFIED: Widget mounted: $mounted');
+      debugPrint(
+        '[BANK_CAPTURE] SIMPLIFIED: Checking bank details for learner: $learnerId',
+      );
+      debugPrint('[BANK_CAPTURE] SIMPLIFIED: Widget mounted: $mounted');
 
       // CRASH FIX: Immediate return if widget not mounted
       if (!mounted) {
-        print(
-            '[BANK_CAPTURE] SIMPLIFIED: Widget not mounted - returning true to prevent blocking');
+        debugPrint(
+          '[BANK_CAPTURE] SIMPLIFIED: Widget not mounted - returning true to prevent blocking',
+        );
         return true;
       }
 
-      final bankData =
-          await _getLearnerBankDetailsForValidation(learnerId, learnerProfile);
-      print(
-          '[BANK_CAPTURE] SIMPLIFIED: Retrieved bank data: ${bankData.keys.length} fields');
+      final bankData = await _getLearnerBankDetailsForValidation(
+        learnerId,
+        learnerProfile,
+      );
+      debugPrint(
+        '[BANK_CAPTURE] SIMPLIFIED: Retrieved bank data: ${bankData.keys.length} fields',
+      );
 
       final missingBankLabels = _getMissingRequiredBankFieldLabels(bankData);
-      print(
-          '[BANK_CAPTURE] SIMPLIFIED: Missing bank labels: $missingBankLabels');
+      debugPrint(
+        '[BANK_CAPTURE] SIMPLIFIED: Missing bank labels: $missingBankLabels',
+      );
 
       if (missingBankLabels.isEmpty) {
-        print(
-            '[BANK_CAPTURE] SIMPLIFIED: All bank details complete - returning true');
+        debugPrint(
+          '[BANK_CAPTURE] SIMPLIFIED: All bank details complete - returning true',
+        );
         return true;
       }
 
       // CRASH FIX: Check mounted state again before any UI operations
       if (!mounted) {
-        print(
-            '[BANK_CAPTURE] SIMPLIFIED: Widget unmounted during check - returning true');
+        debugPrint(
+          '[BANK_CAPTURE] SIMPLIFIED: Widget unmounted during check - returning true',
+        );
         return true;
       }
 
-      print('[BANK_CAPTURE] SIMPLIFIED: Showing missing bank details snackbar');
+      debugPrint(
+        '[BANK_CAPTURE] SIMPLIFIED: Showing missing bank details snackbar',
+      );
       try {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content:
-                Text('Missing bank details: ${missingBankLabels.join(', ')}'),
+            content: Text(
+              'Missing bank details: ${missingBankLabels.join(', ')}',
+            ),
             backgroundColor: Colors.orange,
             duration: const Duration(seconds: 2), // Shorter duration
           ),
         );
       } catch (e) {
-        print('[BANK_CAPTURE] SIMPLIFIED: Snackbar error (ignored): $e');
+        debugPrint('[BANK_CAPTURE] SIMPLIFIED: Snackbar error (ignored): $e');
       }
 
       // CRASH FIX: Shorter delay and additional mounted check
       await Future.delayed(const Duration(milliseconds: 100));
       if (!mounted) {
-        print(
-            '[BANK_CAPTURE] SIMPLIFIED: Widget unmounted after delay - returning true');
+        debugPrint(
+          '[BANK_CAPTURE] SIMPLIFIED: Widget unmounted after delay - returning true',
+        );
         return true;
       }
 
       // CRASH FIX: Wrap dialog call in try-catch
       try {
-        print(
-            '[BANK_CAPTURE] SIMPLIFIED: Calling bank details dialog for learner: $learnerId');
+        debugPrint(
+          '[BANK_CAPTURE] SIMPLIFIED: Calling bank details dialog for learner: $learnerId',
+        );
         final saved = await _showBankDetailsCaptureDialog(learnerId, bankData);
-        print('[BANK_CAPTURE] SIMPLIFIED: Dialog returned: $saved');
+        debugPrint('[BANK_CAPTURE] SIMPLIFIED: Dialog returned: $saved');
       } catch (e) {
-        print('[BANK_CAPTURE] SIMPLIFIED: Dialog error (ignored): $e');
+        debugPrint('[BANK_CAPTURE] SIMPLIFIED: Dialog error (ignored): $e');
       }
 
       // CRASH FIX: Always return true to prevent any blocking or crashes
-      print(
-          '[BANK_CAPTURE] SIMPLIFIED: Bank details flow completed - returning true');
+      debugPrint(
+        '[BANK_CAPTURE] SIMPLIFIED: Bank details flow completed - returning true',
+      );
       return true;
     } catch (e) {
-      print('[BANK_CAPTURE] SIMPLIFIED: ERROR in bank details function: $e');
+      debugPrint(
+        '[BANK_CAPTURE] SIMPLIFIED: ERROR in bank details function: $e',
+      );
       // Always return true to prevent blocking the flow
       return true;
     }
@@ -3376,8 +4011,9 @@ class _ClockInPageState extends State<ClockInPage>
     Map<String, dynamic>? learnerProfile,
   ) async {
     try {
-      print(
-          '[BANK_VALIDATION] SIMPLIFIED: Starting bank validation for learner: $learnerId');
+      debugPrint(
+        '[BANK_VALIDATION] SIMPLIFIED: Starting bank validation for learner: $learnerId',
+      );
 
       // CRASH FIX: Simplified approach - only use local data to prevent widget lifecycle conflicts
       final merged = <String, dynamic>{};
@@ -3387,51 +4023,57 @@ class _ClockInPageState extends State<ClockInPage>
 
       // NEW: First check online database for bank details
       try {
-        print(
-            '[BANK_VALIDATION] ONLINE: Checking online database for bank details...');
+        debugPrint(
+          '[BANK_VALIDATION] ONLINE: Checking online database for bank details...',
+        );
         final onlineBankData = await _checkOnlineBankDetails(learnerId);
         if (onlineBankData != null && onlineBankData.isNotEmpty) {
           merged.addAll(onlineBankData);
-          print(
-              '[BANK_VALIDATION] ONLINE: Found online bank details - using server data');
+          debugPrint(
+            '[BANK_VALIDATION] ONLINE: Found online bank details - using server data',
+          );
           return merged; // Return immediately if online data exists
         } else {
-          print('[BANK_VALIDATION] ONLINE: No online bank details found');
+          debugPrint('[BANK_VALIDATION] ONLINE: No online bank details found');
         }
       } catch (e) {
-        print(
-            '[BANK_VALIDATION] ONLINE: Online check failed: $e - falling back to local');
+        debugPrint(
+          '[BANK_VALIDATION] ONLINE: Online check failed: $e - falling back to local',
+        );
       }
 
       // Fallback: Check local database if online check fails
       try {
         final learnerIdInt = int.tryParse(learnerId);
         if (learnerIdInt != null) {
-          final localBank =
-              await DatabaseHelper().fetchLearnerBankDetails(learnerIdInt);
+          final localBank = await DatabaseHelper().fetchLearnerBankDetails(
+            learnerIdInt,
+          );
           if (localBank != null) {
             merged.addAll(localBank);
-            print('[BANK_VALIDATION] LOCAL: Found local bank details');
+            debugPrint('[BANK_VALIDATION] LOCAL: Found local bank details');
           } else {
-            print('[BANK_VALIDATION] LOCAL: No local bank details found');
+            debugPrint('[BANK_VALIDATION] LOCAL: No local bank details found');
           }
         }
       } catch (e) {
-        print('[BANK_VALIDATION] LOCAL: Local bank fetch failed: $e');
+        debugPrint('[BANK_VALIDATION] LOCAL: Local bank fetch failed: $e');
       }
 
-      print(
-          '[BANK_VALIDATION] SIMPLIFIED: Returning merged data (${merged.keys.length} fields)');
+      debugPrint(
+        '[BANK_VALIDATION] SIMPLIFIED: Returning merged data (${merged.keys.length} fields)',
+      );
       return merged;
     } catch (e) {
-      print('[BANK_VALIDATION] SIMPLIFIED: ERROR in bank validation: $e');
+      debugPrint('[BANK_VALIDATION] SIMPLIFIED: ERROR in bank validation: $e');
       // Return empty map on error to prevent crashes
       return <String, dynamic>{};
     }
   }
 
   List<String> _getMissingRequiredBankFieldLabels(
-      Map<String, dynamic> bankData) {
+    Map<String, dynamic> bankData,
+  ) {
     final missing = <String>[];
     for (final rule in _requiredBankRules) {
       if (_isRuleMissing(bankData, rule.keys)) {
@@ -3443,9 +4085,12 @@ class _ClockInPageState extends State<ClockInPage>
 
   // NEW: Check online database for bank details using the new endpoint
   Future<Map<String, dynamic>?> _checkOnlineBankDetails(
-      String learnerId) async {
+    String learnerId,
+  ) async {
     try {
-      print('[ONLINE_BANK] Checking online database for learner: $learnerId');
+      debugPrint(
+        '[ONLINE_BANK] Checking online database for learner: $learnerId',
+      );
 
       final url = Uri.parse(AppConfig.checkBankDetailsUrl);
       final response = await http.post(
@@ -3456,12 +4101,13 @@ class _ClockInPageState extends State<ClockInPage>
 
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
-        print('[ONLINE_BANK] Response: ${response.body}');
+        debugPrint('[ONLINE_BANK] Response: ${response.body}');
 
         if (data['success'] == true && data['has_bank_details'] == true) {
           final bankDetails = data['bank_details'];
-          print(
-              '[ONLINE_BANK] Found online bank details: ${bankDetails['bank_name']}');
+          debugPrint(
+            '[ONLINE_BANK] Found online bank details: ${bankDetails['bank_name']}',
+          );
 
           // Convert server response to format expected by the app
           final localBankData = {
@@ -3478,26 +4124,30 @@ class _ClockInPageState extends State<ClockInPage>
 
           return localBankData;
         } else {
-          print('[ONLINE_BANK] No bank details found on server');
+          debugPrint('[ONLINE_BANK] No bank details found on server');
           return null;
         }
       } else {
-        print('[ONLINE_BANK] Server error: ${response.statusCode}');
+        debugPrint('[ONLINE_BANK] Server error: ${response.statusCode}');
         return null;
       }
     } catch (e) {
-      print('[ONLINE_BANK] Error checking online bank details: $e');
+      debugPrint('[ONLINE_BANK] Error checking online bank details: $e');
       return null;
     }
   }
 
   Future<bool> _showBankDetailsCaptureDialog(
-      String learnerId, Map<String, dynamic> existingBank) async {
-    print('[BANK_DIALOG] ========== STARTING BANK DIALOG ==========');
-    print('[BANK_DIALOG] Starting bank details dialog for learner: $learnerId');
-    print('[BANK_DIALOG] Existing bank data: $existingBank');
-    print('[BANK_DIALOG] Widget mounted status: $mounted');
-    print('[BANK_DIALOG] Context hashCode: ${context.hashCode}');
+    String learnerId,
+    Map<String, dynamic> existingBank,
+  ) async {
+    debugPrint('[BANK_DIALOG] ========== STARTING BANK DIALOG ==========');
+    debugPrint(
+      '[BANK_DIALOG] Starting bank details dialog for learner: $learnerId',
+    );
+    debugPrint('[BANK_DIALOG] Existing bank data: $existingBank');
+    debugPrint('[BANK_DIALOG] Widget mounted status: $mounted');
+    debugPrint('[BANK_DIALOG] Context hashCode: ${context.hashCode}');
 
     final accountNumberController = TextEditingController(
       text: existingBank['BankAccount']?.toString() ?? '',
@@ -3512,19 +4162,22 @@ class _ClockInPageState extends State<ClockInPage>
     if (initialSelectedBank != null && initialSelectedBank.isNotEmpty) {
       branchCodeController.text =
           _bankCodes[initialSelectedBank] ?? branchCodeController.text;
-      print(
-          '[BANK_DIALOG] Updated branch code from bank selection: "${branchCodeController.text}"');
+      debugPrint(
+        '[BANK_DIALOG] Updated branch code from bank selection: "${branchCodeController.text}"',
+      );
     }
 
-    print('[BANK_DIALOG] About to call showDialog - context mounted: $mounted');
-    print('[BANK_DIALOG] Context widget: ${context.widget.runtimeType}');
+    debugPrint(
+      '[BANK_DIALOG] About to call showDialog - context mounted: $mounted',
+    );
+    debugPrint('[BANK_DIALOG] Context widget: ${context.widget.runtimeType}');
 
     Map<String, String>? submittedBankData;
 
     try {
       // CRITICAL FIX: Ensure context is still mounted before showing dialog
       if (!mounted) {
-        print('[BANK_DIALOG] Context not mounted, cannot show dialog');
+        debugPrint('[BANK_DIALOG] Context not mounted, cannot show dialog');
         accountNumberController.dispose();
         branchCodeController.dispose();
         return false;
@@ -3534,10 +4187,12 @@ class _ClockInPageState extends State<ClockInPage>
         context: context,
         barrierDismissible: false,
         builder: (dialogContext) {
-          print(
-              '[BANK_DIALOG] Dialog builder called - dialogContext: ${dialogContext.hashCode}');
-          print(
-              '[BANK_DIALOG] Dialog context widget: ${dialogContext.widget.runtimeType}');
+          debugPrint(
+            '[BANK_DIALOG] Dialog builder called - dialogContext: ${dialogContext.hashCode}',
+          );
+          debugPrint(
+            '[BANK_DIALOG] Dialog context widget: ${dialogContext.widget.runtimeType}',
+          );
 
           // Declare state variables INSIDE the StatefulBuilder's scope
           String? selectedBank = initialSelectedBank;
@@ -3546,10 +4201,12 @@ class _ClockInPageState extends State<ClockInPage>
 
           return StatefulBuilder(
             builder: (builderContext, setDialogState) {
-              print(
-                  '[BANK_DIALOG] StatefulBuilder called - builderContext: ${builderContext.hashCode}');
-              print(
-                  '[BANK_DIALOG] StatefulBuilder setDialogState: ${setDialogState.runtimeType}');
+              debugPrint(
+                '[BANK_DIALOG] StatefulBuilder called - builderContext: ${builderContext.hashCode}',
+              );
+              debugPrint(
+                '[BANK_DIALOG] StatefulBuilder setDialogState: ${setDialogState.runtimeType}',
+              );
 
               // Create a safe setState wrapper
               void safeSetDialogState(VoidCallback fn) {
@@ -3557,15 +4214,16 @@ class _ClockInPageState extends State<ClockInPage>
                   if (builderContext.mounted) {
                     setDialogState(fn);
                   } else {
-                    print(
-                        '[BANK_DIALOG] Context not mounted, skipping setState');
+                    debugPrint(
+                      '[BANK_DIALOG] Context not mounted, skipping setState',
+                    );
                   }
                 } catch (e) {
-                  print('[BANK_DIALOG] Error in safeSetDialogState: $e');
+                  debugPrint('[BANK_DIALOG] Error in safeSetDialogState: $e');
                 }
               }
 
-              print('[BANK_DIALOG] Creating AlertDialog widget');
+              debugPrint('[BANK_DIALOG] Creating AlertDialog widget');
               return AlertDialog(
                 title: const Text('Bank Details'),
                 content: SingleChildScrollView(
@@ -3576,17 +4234,21 @@ class _ClockInPageState extends State<ClockInPage>
                       DropdownButtonFormField<String>(
                         value:
                             _banks.contains(selectedBank) ? selectedBank : null,
-                        decoration:
-                            const InputDecoration(labelText: 'Bank Name'),
+                        decoration: const InputDecoration(
+                          labelText: 'Bank Name',
+                        ),
                         items: _banks
-                            .map((bank) => DropdownMenuItem(
-                                  value: bank,
-                                  child: Text(bank),
-                                ))
+                            .map(
+                              (bank) => DropdownMenuItem(
+                                value: bank,
+                                child: Text(bank),
+                              ),
+                            )
                             .toList(),
                         onChanged: (value) {
-                          print(
-                              '[BANK_DIALOG] Bank dropdown changed to: $value');
+                          debugPrint(
+                            '[BANK_DIALOG] Bank dropdown changed to: $value',
+                          );
                           try {
                             // Check if the dialog is still mounted before calling setState
                             if (builderContext.mounted) {
@@ -3597,17 +4259,21 @@ class _ClockInPageState extends State<ClockInPage>
                                       _bankCodes[value] ?? '';
                                 }
                               });
-                              print(
-                                  '[BANK_DIALOG] Bank dropdown state updated successfully');
+                              debugPrint(
+                                '[BANK_DIALOG] Bank dropdown state updated successfully',
+                              );
                             } else {
-                              print(
-                                  '[BANK_DIALOG] Dialog context not mounted, skipping setState');
+                              debugPrint(
+                                '[BANK_DIALOG] Dialog context not mounted, skipping setState',
+                              );
                             }
                           } catch (e) {
-                            print(
-                                '[BANK_DIALOG] ERROR in bank dropdown setState: $e');
-                            print(
-                                '[BANK_DIALOG] Stack trace: ${StackTrace.current}');
+                            debugPrint(
+                              '[BANK_DIALOG] ERROR in bank dropdown setState: $e',
+                            );
+                            debugPrint(
+                              '[BANK_DIALOG] Stack trace: ${StackTrace.current}',
+                            );
                           }
                         },
                       ),
@@ -3616,34 +4282,42 @@ class _ClockInPageState extends State<ClockInPage>
                         value: _accountTypes.contains(selectedAccountType)
                             ? selectedAccountType
                             : null,
-                        decoration:
-                            const InputDecoration(labelText: 'Account Type'),
+                        decoration: const InputDecoration(
+                          labelText: 'Account Type',
+                        ),
                         items: _accountTypes
-                            .map((type) => DropdownMenuItem(
-                                  value: type,
-                                  child: Text(type),
-                                ))
+                            .map(
+                              (type) => DropdownMenuItem(
+                                value: type,
+                                child: Text(type),
+                              ),
+                            )
                             .toList(),
                         onChanged: (value) {
-                          print(
-                              '[BANK_DIALOG] Account type dropdown changed to: $value');
+                          debugPrint(
+                            '[BANK_DIALOG] Account type dropdown changed to: $value',
+                          );
                           try {
                             // Check if the dialog is still mounted before calling setState
                             if (builderContext.mounted) {
                               safeSetDialogState(() {
                                 selectedAccountType = value;
                               });
-                              print(
-                                  '[BANK_DIALOG] Account type dropdown state updated successfully');
+                              debugPrint(
+                                '[BANK_DIALOG] Account type dropdown state updated successfully',
+                              );
                             } else {
-                              print(
-                                  '[BANK_DIALOG] Dialog context not mounted, skipping setState');
+                              debugPrint(
+                                '[BANK_DIALOG] Dialog context not mounted, skipping setState',
+                              );
                             }
                           } catch (e) {
-                            print(
-                                '[BANK_DIALOG] ERROR in account type dropdown setState: $e');
-                            print(
-                                '[BANK_DIALOG] Stack trace: ${StackTrace.current}');
+                            debugPrint(
+                              '[BANK_DIALOG] ERROR in account type dropdown setState: $e',
+                            );
+                            debugPrint(
+                              '[BANK_DIALOG] Stack trace: ${StackTrace.current}',
+                            );
                           }
                         },
                       ),
@@ -3659,15 +4333,18 @@ class _ClockInPageState extends State<ClockInPage>
                       TextField(
                         controller: branchCodeController,
                         keyboardType: TextInputType.number,
-                        decoration:
-                            const InputDecoration(labelText: 'Branch Code'),
+                        decoration: const InputDecoration(
+                          labelText: 'Branch Code',
+                        ),
                       ),
                       if (errorMessage != null) ...[
                         const SizedBox(height: 10),
                         Text(
                           errorMessage!,
-                          style:
-                              const TextStyle(color: Colors.red, fontSize: 12),
+                          style: const TextStyle(
+                            color: Colors.red,
+                            fontSize: 12,
+                          ),
                         ),
                       ],
                     ],
@@ -3676,59 +4353,70 @@ class _ClockInPageState extends State<ClockInPage>
                 actions: [
                   TextButton(
                     onPressed: () {
-                      print('[BANK_DIALOG] Cancel button pressed');
+                      debugPrint('[BANK_DIALOG] Cancel button pressed');
                       Navigator.of(dialogContext).pop(null);
                     },
                     child: const Text('Cancel'),
                   ),
                   ElevatedButton(
                     onPressed: () {
-                      print(
-                          '[BANK_DIALOG] ========== SAVE BUTTON PRESSED ==========');
-                      print(
-                          '[BANK_DIALOG] Save button pressed - context mounted: ${builderContext.mounted}');
-                      print(
-                          '[BANK_DIALOG] Dialog context mounted: ${dialogContext.mounted}');
+                      debugPrint(
+                        '[BANK_DIALOG] ========== SAVE BUTTON PRESSED ==========',
+                      );
+                      debugPrint(
+                        '[BANK_DIALOG] Save button pressed - context mounted: ${builderContext.mounted}',
+                      );
+                      debugPrint(
+                        '[BANK_DIALOG] Dialog context mounted: ${dialogContext.mounted}',
+                      );
 
                       final bankName = selectedBank?.trim() ?? '';
                       final bankType = selectedAccountType?.trim() ?? '';
                       final accountNumber = accountNumberController.text.trim();
                       final bankCode = branchCodeController.text.trim();
 
-                      print(
-                          '[BANK_DIALOG] Validating fields: bankName=$bankName, bankType=$bankType, accountNumber=$accountNumber, bankCode=$bankCode');
+                      debugPrint(
+                        '[BANK_DIALOG] Validating fields: bankName=$bankName, bankType=$bankType, accountNumber=$accountNumber, bankCode=$bankCode',
+                      );
 
                       if (bankName.isEmpty ||
                           bankType.isEmpty ||
                           accountNumber.isEmpty ||
                           bankCode.isEmpty) {
-                        print(
-                            '[BANK_DIALOG] Validation failed - missing fields');
+                        debugPrint(
+                          '[BANK_DIALOG] Validation failed - missing fields',
+                        );
                         try {
                           // Check if the dialog is still mounted before calling setState
                           if (builderContext.mounted) {
                             safeSetDialogState(() {
                               errorMessage = 'Please complete all bank fields.';
                             });
-                            print(
-                                '[BANK_DIALOG] Error message set successfully');
+                            debugPrint(
+                              '[BANK_DIALOG] Error message set successfully',
+                            );
                           } else {
-                            print(
-                                '[BANK_DIALOG] Dialog context not mounted, skipping error setState');
+                            debugPrint(
+                              '[BANK_DIALOG] Dialog context not mounted, skipping error setState',
+                            );
                           }
                         } catch (e) {
-                          print(
-                              '[BANK_DIALOG] ERROR setting error message: $e');
-                          print(
-                              '[BANK_DIALOG] Stack trace: ${StackTrace.current}');
+                          debugPrint(
+                            '[BANK_DIALOG] ERROR setting error message: $e',
+                          );
+                          debugPrint(
+                            '[BANK_DIALOG] Stack trace: ${StackTrace.current}',
+                          );
                         }
                         return;
                       }
 
-                      print(
-                          '[BANK_DIALOG] Validation passed, attempting to close dialog');
-                      print(
-                          '[BANK_DIALOG] About to call Navigator.pop with data');
+                      debugPrint(
+                        '[BANK_DIALOG] Validation passed, attempting to close dialog',
+                      );
+                      debugPrint(
+                        '[BANK_DIALOG] About to call Navigator.pop with data',
+                      );
 
                       try {
                         final resultData = {
@@ -3737,34 +4425,43 @@ class _ClockInPageState extends State<ClockInPage>
                           'BankAccount': accountNumber,
                           'BankCode': bankCode,
                         };
-                        print(
-                            '[BANK_DIALOG] Result data prepared: $resultData');
+                        debugPrint(
+                          '[BANK_DIALOG] Result data prepared: $resultData',
+                        );
 
                         Navigator.of(dialogContext).pop(resultData);
-                        print(
-                            '[BANK_DIALOG] Navigator.pop called successfully');
+                        debugPrint(
+                          '[BANK_DIALOG] Navigator.pop called successfully',
+                        );
                       } catch (e) {
-                        print(
-                            '[BANK_DIALOG] CRITICAL ERROR closing dialog: $e');
-                        print('[BANK_DIALOG] Error type: ${e.runtimeType}');
-                        print(
-                            '[BANK_DIALOG] Stack trace: ${StackTrace.current}');
+                        debugPrint(
+                          '[BANK_DIALOG] CRITICAL ERROR closing dialog: $e',
+                        );
+                        debugPrint(
+                          '[BANK_DIALOG] Error type: ${e.runtimeType}',
+                        );
+                        debugPrint(
+                          '[BANK_DIALOG] Stack trace: ${StackTrace.current}',
+                        );
 
                         // Try alternative approach
                         try {
-                          print(
-                              '[BANK_DIALOG] Attempting alternative Navigator.pop');
+                          debugPrint(
+                            '[BANK_DIALOG] Attempting alternative Navigator.pop',
+                          );
                           Navigator.pop(dialogContext, {
                             'BankName': bankName,
                             'bankType': bankType,
                             'BankAccount': accountNumber,
                             'BankCode': bankCode,
                           });
-                          print(
-                              '[BANK_DIALOG] Alternative Navigator.pop succeeded');
+                          debugPrint(
+                            '[BANK_DIALOG] Alternative Navigator.pop succeeded',
+                          );
                         } catch (e2) {
-                          print(
-                              '[BANK_DIALOG] Alternative Navigator.pop also failed: $e2');
+                          debugPrint(
+                            '[BANK_DIALOG] Alternative Navigator.pop also failed: $e2',
+                          );
                         }
                       }
                     },
@@ -3777,13 +4474,13 @@ class _ClockInPageState extends State<ClockInPage>
         },
       );
 
-      print('[BANK_DIALOG] ========== DIALOG AWAIT COMPLETED ==========');
-      print('[BANK_DIALOG] Dialog completed, result: $submittedBankData');
-      print('[BANK_DIALOG] Widget still mounted: $mounted');
+      debugPrint('[BANK_DIALOG] ========== DIALOG AWAIT COMPLETED ==========');
+      debugPrint('[BANK_DIALOG] Dialog completed, result: $submittedBankData');
+      debugPrint('[BANK_DIALOG] Widget still mounted: $mounted');
     } catch (e) {
-      print('[BANK_DIALOG] CRITICAL ERROR in showDialog: $e');
-      print('[BANK_DIALOG] Error type: ${e.runtimeType}');
-      print('[BANK_DIALOG] Stack trace: ${StackTrace.current}');
+      debugPrint('[BANK_DIALOG] CRITICAL ERROR in showDialog: $e');
+      debugPrint('[BANK_DIALOG] Error type: ${e.runtimeType}');
+      debugPrint('[BANK_DIALOG] Stack trace: ${StackTrace.current}');
 
       // Dispose controllers safely and return false on error
       try {
@@ -3804,14 +4501,14 @@ class _ClockInPageState extends State<ClockInPage>
           branchCodeController.dispose();
         }
 
-        print('[BANK_DIALOG] Controllers disposed safely after error');
+        debugPrint('[BANK_DIALOG] Controllers disposed safely after error');
       } catch (disposeError) {
-        print('[BANK_DIALOG] Error disposing controllers: $disposeError');
+        debugPrint('[BANK_DIALOG] Error disposing controllers: $disposeError');
       }
       return false;
     }
 
-    print('[BANK_DIALOG] About to dispose controllers safely');
+    debugPrint('[BANK_DIALOG] About to dispose controllers safely');
 
     // CRITICAL FIX: Add delay to ensure dialog is completely closed before disposing controllers
     // This prevents the dependents.isEmpty error when controllers are disposed while still referenced
@@ -3824,7 +4521,8 @@ class _ClockInPageState extends State<ClockInPage>
         debugPrint('[BANK_DIALOG] accountNumberController disposed safely');
       } else {
         debugPrint(
-            '[BANK_DIALOG] accountNumberController still has listeners, forcing disposal...');
+          '[BANK_DIALOG] accountNumberController still has listeners, forcing disposal...',
+        );
         // Force clear listeners before disposal
         accountNumberController.removeListener(() {});
         accountNumberController.dispose();
@@ -3837,40 +4535,45 @@ class _ClockInPageState extends State<ClockInPage>
         debugPrint('[BANK_DIALOG] branchCodeController disposed safely');
       } else {
         debugPrint(
-            '[BANK_DIALOG] branchCodeController still has listeners, forcing disposal...');
+          '[BANK_DIALOG] branchCodeController still has listeners, forcing disposal...',
+        );
         // Force clear listeners before disposal
         branchCodeController.removeListener(() {});
         branchCodeController.dispose();
         debugPrint('[BANK_DIALOG] branchCodeController force disposed');
       }
 
-      print('[BANK_DIALOG] Controllers disposed successfully');
+      debugPrint('[BANK_DIALOG] Controllers disposed successfully');
     } catch (e) {
-      print('[BANK_DIALOG] ERROR disposing controllers: $e');
+      debugPrint('[BANK_DIALOG] ERROR disposing controllers: $e');
       debugPrint(
-          '[BANK_DIALOG] Controller disposal error type: ${e.runtimeType}');
+        '[BANK_DIALOG] Controller disposal error type: ${e.runtimeType}',
+      );
       debugPrint(
-          '[BANK_DIALOG] Controller disposal stack trace: ${StackTrace.current}');
+        '[BANK_DIALOG] Controller disposal stack trace: ${StackTrace.current}',
+      );
     }
 
-    print('[BANK_DIALOG] Submitted data: $submittedBankData');
+    debugPrint('[BANK_DIALOG] Submitted data: $submittedBankData');
     if (submittedBankData == null) {
-      print('[BANK_DIALOG] User cancelled dialog - returning false');
+      debugPrint('[BANK_DIALOG] User cancelled dialog - returning false');
       return false;
     }
 
-    print('[BANK_DIALOG] ========== STARTING SAVE OPERATION ==========');
-    print('[BANK_DIALOG] About to save bank details...');
-    print('[BANK_DIALOG] Widget mounted before save: $mounted');
+    debugPrint('[BANK_DIALOG] ========== STARTING SAVE OPERATION ==========');
+    debugPrint('[BANK_DIALOG] About to save bank details...');
+    debugPrint('[BANK_DIALOG] Widget mounted before save: $mounted');
 
     try {
-      final ok =
-          await _upsertLearnerBankDetailsLocal(learnerId, submittedBankData);
-      print('[BANK_DIALOG] Save operation completed with result: $ok');
-      print('[BANK_DIALOG] Widget mounted after save: $mounted');
+      final ok = await _upsertLearnerBankDetailsLocal(
+        learnerId,
+        submittedBankData,
+      );
+      debugPrint('[BANK_DIALOG] Save operation completed with result: $ok');
+      debugPrint('[BANK_DIALOG] Widget mounted after save: $mounted');
 
       if (!ok && mounted) {
-        print('[BANK_DIALOG] Save failed, showing error snackbar');
+        debugPrint('[BANK_DIALOG] Save failed, showing error snackbar');
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Failed to save bank details. Please try again.'),
@@ -3878,36 +4581,40 @@ class _ClockInPageState extends State<ClockInPage>
           ),
         );
       } else if (ok) {
-        print('[BANK_DIALOG] Save successful!');
+        debugPrint('[BANK_DIALOG] Save successful!');
       }
 
       return ok;
     } catch (e) {
-      print('[BANK_DIALOG] CRITICAL ERROR in save operation: $e');
-      print('[BANK_DIALOG] Error type: ${e.runtimeType}');
-      print('[BANK_DIALOG] Stack trace: ${StackTrace.current}');
+      debugPrint('[BANK_DIALOG] CRITICAL ERROR in save operation: $e');
+      debugPrint('[BANK_DIALOG] Error type: ${e.runtimeType}');
+      debugPrint('[BANK_DIALOG] Stack trace: ${StackTrace.current}');
       return false;
     }
   }
 
   Future<bool> _upsertLearnerBankDetailsLocal(
-      String learnerId, Map<String, dynamic> bankData) async {
-    print('[BANK_SAVE] ========== STARTING BANK SAVE OPERATION ==========');
-    print('[BANK_SAVE] Starting save for learner: $learnerId');
-    print('[BANK_SAVE] Bank data: $bankData');
-    print('[BANK_SAVE] Widget mounted: $mounted');
+    String learnerId,
+    Map<String, dynamic> bankData,
+  ) async {
+    debugPrint(
+      '[BANK_SAVE] ========== STARTING BANK SAVE OPERATION ==========',
+    );
+    debugPrint('[BANK_SAVE] Starting save for learner: $learnerId');
+    debugPrint('[BANK_SAVE] Bank data: $bankData');
+    debugPrint('[BANK_SAVE] Widget mounted: $mounted');
 
     final learnerIdInt = int.tryParse(learnerId);
     if (learnerIdInt == null) {
-      print('[BANK_SAVE] ERROR: Invalid learner ID: $learnerId');
+      debugPrint('[BANK_SAVE] ERROR: Invalid learner ID: $learnerId');
       return false;
     }
-    print('[BANK_SAVE] Parsed learner ID: $learnerIdInt');
+    debugPrint('[BANK_SAVE] Parsed learner ID: $learnerIdInt');
 
     try {
-      print('[BANK_SAVE] Getting database instance...');
+      debugPrint('[BANK_SAVE] Getting database instance...');
       final db = await DatabaseHelper().database;
-      print('[BANK_SAVE] Database instance obtained successfully');
+      debugPrint('[BANK_SAVE] Database instance obtained successfully');
 
       final payload = {
         'LearnerID': learnerIdInt,
@@ -3917,40 +4624,40 @@ class _ClockInPageState extends State<ClockInPage>
         'BankCode': bankData['BankCode']?.toString().trim() ?? '',
         'synced': 0,
       };
-      print('[BANK_SAVE] Payload prepared: $payload');
+      debugPrint('[BANK_SAVE] Payload prepared: $payload');
 
-      print('[BANK_SAVE] Checking for existing bank details...');
+      debugPrint('[BANK_SAVE] Checking for existing bank details...');
       final existing = await db.query(
         'bankdetails',
         where: 'LearnerID = ?',
         whereArgs: [learnerIdInt],
       );
-      print('[BANK_SAVE] Existing records found: ${existing.length}');
+      debugPrint('[BANK_SAVE] Existing records found: ${existing.length}');
 
       if (existing.isEmpty) {
-        print('[BANK_SAVE] Inserting new bank details...');
+        debugPrint('[BANK_SAVE] Inserting new bank details...');
         final insertResult = await db.insert('bankdetails', payload);
-        print('[BANK_SAVE] Insert result: $insertResult');
+        debugPrint('[BANK_SAVE] Insert result: $insertResult');
       } else {
-        print('[BANK_SAVE] Updating existing bank details...');
+        debugPrint('[BANK_SAVE] Updating existing bank details...');
         final updateResult = await db.update(
           'bankdetails',
           payload,
           where: 'LearnerID = ?',
           whereArgs: [learnerIdInt],
         );
-        print('[BANK_SAVE] Update result: $updateResult');
+        debugPrint('[BANK_SAVE] Update result: $updateResult');
       }
 
-      print('[BANK_SAVE] Local save completed successfully');
+      debugPrint('[BANK_SAVE] Local save completed successfully');
 
       // Try to save online if connected
-      print('[BANK_SAVE] Checking connectivity for online save...');
+      debugPrint('[BANK_SAVE] Checking connectivity for online save...');
       final isOnline = await _checkConnectivity();
-      print('[BANK_SAVE] Online status: $isOnline');
+      debugPrint('[BANK_SAVE] Online status: $isOnline');
 
       if (isOnline) {
-        print('[BANK_SAVE] Attempting online save...');
+        debugPrint('[BANK_SAVE] Attempting online save...');
         try {
           final onlinePayload = {
             'LearnerID': learnerId,
@@ -3959,9 +4666,9 @@ class _ClockInPageState extends State<ClockInPage>
               'bankType': bankData['bankType']?.toString().trim() ?? '',
               'BankAccount': bankData['BankAccount']?.toString().trim() ?? '',
               'BankCode': bankData['BankCode']?.toString().trim() ?? '',
-            }
+            },
           };
-          print('[BANK_SAVE] Online payload: $onlinePayload');
+          debugPrint('[BANK_SAVE] Online payload: $onlinePayload');
 
           final response = await http
               .post(
@@ -3971,15 +4678,19 @@ class _ClockInPageState extends State<ClockInPage>
               )
               .timeout(const Duration(seconds: 10));
 
-          print('[BANK_SAVE] Online response status: ${response.statusCode}');
-          print('[BANK_SAVE] Online response body: ${response.body}');
+          debugPrint(
+            '[BANK_SAVE] Online response status: ${response.statusCode}',
+          );
+          debugPrint('[BANK_SAVE] Online response body: ${response.body}');
 
           if (response.statusCode == 200) {
             final responseData = json.decode(response.body);
-            print('[BANK_SAVE] Online response data: $responseData');
+            debugPrint('[BANK_SAVE] Online response data: $responseData');
 
             if (responseData['success'] == true) {
-              print('[BANK_SAVE] Online save successful, marking as synced...');
+              debugPrint(
+                '[BANK_SAVE] Online save successful, marking as synced...',
+              );
               // Mark as synced if online save was successful
               await db.update(
                 'bankdetails',
@@ -3987,31 +4698,35 @@ class _ClockInPageState extends State<ClockInPage>
                 where: 'LearnerID = ?',
                 whereArgs: [learnerIdInt],
               );
-              print('[BANK_SAVE] Record marked as synced');
+              debugPrint('[BANK_SAVE] Record marked as synced');
             } else {
-              print(
-                  '[BANK_SAVE] Online save failed: ${responseData['message'] ?? 'Unknown error'}');
+              debugPrint(
+                '[BANK_SAVE] Online save failed: ${responseData['message'] ?? 'Unknown error'}',
+              );
             }
           } else {
-            print(
-                '[BANK_SAVE] Online save failed with status: ${response.statusCode}');
+            debugPrint(
+              '[BANK_SAVE] Online save failed with status: ${response.statusCode}',
+            );
           }
         } catch (e) {
-          print('[BANK_SAVE] Online save exception: $e');
-          print(
-              '[BANK_SAVE] Online save failed, but local save succeeded - will sync later');
+          debugPrint('[BANK_SAVE] Online save exception: $e');
+          debugPrint(
+            '[BANK_SAVE] Online save failed, but local save succeeded - will sync later',
+          );
         }
       } else {
-        print('[BANK_SAVE] Offline mode - local save only');
+        debugPrint('[BANK_SAVE] Offline mode - local save only');
       }
 
-      print(
-          '[BANK_SAVE] ========== BANK SAVE OPERATION COMPLETED SUCCESSFULLY ==========');
+      debugPrint(
+        '[BANK_SAVE] ========== BANK SAVE OPERATION COMPLETED SUCCESSFULLY ==========',
+      );
       return true;
     } catch (e) {
-      print('[BANK_SAVE] CRITICAL ERROR in save operation: $e');
-      print('[BANK_SAVE] Error type: ${e.runtimeType}');
-      print('[BANK_SAVE] Stack trace: ${StackTrace.current}');
+      debugPrint('[BANK_SAVE] CRITICAL ERROR in save operation: $e');
+      debugPrint('[BANK_SAVE] Error type: ${e.runtimeType}');
+      debugPrint('[BANK_SAVE] Stack trace: ${StackTrace.current}');
       return false;
     }
   }
@@ -4025,7 +4740,9 @@ class _ClockInPageState extends State<ClockInPage>
     _RequiredProfileRule(label: 'Language', keys: ['Language']),
     _RequiredProfileRule(label: 'Disability', keys: ['Disability']),
     _RequiredProfileRule(
-        label: 'Cellphone Number', keys: ['CellphoneNumber', 'PhoneNumber']),
+      label: 'Cellphone Number',
+      keys: ['CellphoneNumber', 'PhoneNumber'],
+    ),
     _RequiredProfileRule(label: 'Email', keys: ['Email']),
     _RequiredProfileRule(label: 'Address Line 1', keys: ['AddressLine1']),
     _RequiredProfileRule(label: 'Address Line 2', keys: ['AddressLine2']),
@@ -4039,7 +4756,9 @@ class _ClockInPageState extends State<ClockInPage>
     _RequiredProfileRule(label: 'Next of Kin Contact', keys: ['KinContact']),
     _RequiredProfileRule(label: 'School Name', keys: ['SchoolName']),
     _RequiredProfileRule(
-        label: 'School Completion', keys: ['SchoolCompletion']),
+      label: 'School Completion',
+      keys: ['SchoolCompletion'],
+    ),
     _RequiredProfileRule(label: 'School Location', keys: ['SchoolLocation']),
     _RequiredProfileRule(label: 'School Grade', keys: ['SchoolGrade']),
     _RequiredProfileRule(label: 'Profile Image', keys: ['profile_image']),
@@ -4092,15 +4811,13 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   Future<void> _handleDocumentReupload(String learnerId, String docName) async {
-    await LearnerDocumentClockInService(context).scanAndSaveDocument(
-      learnerId,
-      docName,
-      replaceExisting: true,
-    );
+    await LearnerDocumentClockInService(context)
+        .scanAndSaveDocument(learnerId, docName, replaceExisting: true);
   }
 
   Future<Map<String, dynamic>> _getDetailedDocumentStatuses(
-      String learnerId) async {
+    String learnerId,
+  ) async {
     try {
       if (!await _checkConnectivity()) {
         // Offline: assume local docs are approved
@@ -4161,12 +4878,9 @@ class _ClockInPageState extends State<ClockInPage>
         }
       }
 
-      return {
-        'allApproved': problemDocs.isEmpty,
-        'documents': problemDocs,
-      };
+      return {'allApproved': problemDocs.isEmpty, 'documents': problemDocs};
     } catch (e) {
-      print('[DOCUMENTS] Error fetching detailed statuses: $e');
+      debugPrint('[DOCUMENTS] Error fetching detailed statuses: $e');
       return {'allApproved': false, 'documents': []};
     }
   }
@@ -4218,10 +4932,7 @@ class _ClockInPageState extends State<ClockInPage>
           continue;
         }
 
-        final request = http.MultipartRequest(
-          'POST',
-          Uri.parse(_uploadUrl),
-        )
+        final request = http.MultipartRequest('POST', Uri.parse(_uploadUrl))
           ..fields['learner_id'] = learnerId
           ..fields['documentName'] = documentName
           ..fields['status'] = doc['status']?.toString() ?? 'Pending'
@@ -4230,11 +4941,13 @@ class _ClockInPageState extends State<ClockInPage>
           ..fields['synced'] = '1'
           ..fields['rejection_reason'] =
               doc['rejection_reason']?.toString() ?? ''
-          ..files.add(await http.MultipartFile.fromPath(
-            'learner_document',
-            filePath,
-            filename: filePath.split('/').last,
-          ));
+          ..files.add(
+            await http.MultipartFile.fromPath(
+              'learner_document',
+              filePath,
+              filename: filePath.split('/').last,
+            ),
+          );
 
         final response = await request.send();
         final body = await response.stream.bytesToString();
@@ -4266,7 +4979,8 @@ class _ClockInPageState extends State<ClockInPage>
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-                'Synced $successCount document(s) successfully${failCount > 0 ? ', $failCount failed' : ''}.'),
+              'Synced $successCount document(s) successfully${failCount > 0 ? ', $failCount failed' : ''}.',
+            ),
             backgroundColor: Colors.green,
           ),
         );
@@ -4342,10 +5056,7 @@ class _ClockInPageState extends State<ClockInPage>
         }
 
         try {
-          final request = http.MultipartRequest(
-            'POST',
-            Uri.parse(_uploadUrl),
-          )
+          final request = http.MultipartRequest('POST', Uri.parse(_uploadUrl))
             ..fields['learner_id'] = learnerId
             ..fields['documentName'] = documentName
             ..fields['status'] = doc['status']?.toString() ?? 'Pending'
@@ -4354,11 +5065,13 @@ class _ClockInPageState extends State<ClockInPage>
             ..fields['synced'] = '1'
             ..fields['rejection_reason'] =
                 doc['rejection_reason']?.toString() ?? ''
-            ..files.add(await http.MultipartFile.fromPath(
-              'learner_document',
-              filePath,
-              filename: filePath.split('/').last,
-            ));
+            ..files.add(
+              await http.MultipartFile.fromPath(
+                'learner_document',
+                filePath,
+                filename: filePath.split('/').last,
+              ),
+            );
 
           final response = await request.send();
           final body = await response.stream.bytesToString();
@@ -4412,8 +5125,9 @@ class _ClockInPageState extends State<ClockInPage>
     final dbHelper = DatabaseHelper();
     final localDocs = await dbHelper.fetchLearnerDocuments(learnerId);
     final localExistingDocs = localDocs
-        .map((doc) =>
-            normalizeRequiredDoc(doc['documentName']?.toString() ?? ''))
+        .map(
+          (doc) => normalizeRequiredDoc(doc['documentName']?.toString() ?? ''),
+        )
         .toSet();
 
     // CRITICAL FIX FOR OFFLINE CLOCKING:
@@ -4430,22 +5144,26 @@ class _ClockInPageState extends State<ClockInPage>
             return !serverExistingDocs.contains(normalized) &&
                 !localExistingDocs.contains(normalized);
           }).toList();
-          print('[DOCUMENTS] ONLINE: Missing docs: $missingDocs');
+          debugPrint('[DOCUMENTS] ONLINE: Missing docs: $missingDocs');
           return missingDocs;
         }
       } catch (e) {
-        print(
-            '[DOCUMENTS] ONLINE: Server check failed: $e - falling back to local');
+        debugPrint(
+          '[DOCUMENTS] ONLINE: Server check failed: $e - falling back to local',
+        );
       }
     }
 
     // When offline OR server check failed: trust local database
     final missingDocs = _requiredDocuments
-        .where((requiredDoc) =>
-            !localExistingDocs.contains(normalizeRequiredDoc(requiredDoc)))
+        .where(
+          (requiredDoc) =>
+              !localExistingDocs.contains(normalizeRequiredDoc(requiredDoc)),
+        )
         .toList();
-    print(
-        '[DOCUMENTS] OFFLINE: Missing docs: $missingDocs (based on local database only)');
+    debugPrint(
+      '[DOCUMENTS] OFFLINE: Missing docs: $missingDocs (based on local database only)',
+    );
     return missingDocs;
   }
 
@@ -4591,7 +5309,9 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   Future<bool> _scanAndSaveDocument(
-      String learnerId, String documentName) async {
+    String learnerId,
+    String documentName,
+  ) async {
     // Aggressively request garbage collection before scanning to reduce chance of process death
     await Future.delayed(const Duration(milliseconds: 100));
 
@@ -4604,7 +5324,8 @@ class _ClockInPageState extends State<ClockInPage>
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-              '$documentName already exists for this learner. Keeping existing document.'),
+            '$documentName already exists for this learner. Keeping existing document.',
+          ),
           backgroundColor: Colors.orange,
         ),
       );
@@ -4624,7 +5345,7 @@ class _ClockInPageState extends State<ClockInPage>
     }
 
     try {
-      print('[DOC_SCAN] Starting document scan for $documentName...');
+      debugPrint('[DOC_SCAN] Starting document scan for $documentName...');
 
       // Show loading indicator
       if (mounted) {
@@ -4645,8 +5366,8 @@ class _ClockInPageState extends State<ClockInPage>
         );
       }
 
-      final scanner = FlutterDocScanner();
-      print('[DOC_SCAN] Scanner initialized, calling getScanDocuments...');
+      // final scanner = FlutterDocScanner();
+      debugPrint('[DOC_SCAN] Scanner initialized, calling getScanDocuments...');
 
       // CRITICAL FIX: Use DocumentScannerManager for proper state management
       final scannerManager = DocumentScannerManager();
@@ -4654,14 +5375,17 @@ class _ClockInPageState extends State<ClockInPage>
       // Check if scanner is already busy
       if (scannerManager.isScanning) {
         throw Exception(
-            'Scanner is already in use. Please wait and try again.');
+          'Scanner is already in use. Please wait and try again.',
+        );
       }
 
       // Use the scanner manager with built-in retry logic
       final scanResult = await Future.any([
         scannerManager.scanDocuments(page: 80, maxRetries: 3),
         Future.delayed(
-            const Duration(minutes: 5), () => null), // 5 minute timeout
+          const Duration(minutes: 5),
+          () => null,
+        ), // 5 minute timeout
       ]);
 
       // Close loading dialog
@@ -4669,11 +5393,11 @@ class _ClockInPageState extends State<ClockInPage>
         Navigator.of(context).pop();
       }
 
-      print('[DOC_SCAN] Scan result received: ${scanResult?.runtimeType}');
+      debugPrint('[DOC_SCAN] Scan result received: ${scanResult?.runtimeType}');
 
       // Handle user cancellation or timeout
       if (scanResult == null) {
-        print('[DOC_SCAN] Scan cancelled or timed out');
+        debugPrint('[DOC_SCAN] Scan cancelled or timed out');
         if (!mounted) return false;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -4687,22 +5411,23 @@ class _ClockInPageState extends State<ClockInPage>
       if (scanResult is! Map ||
           !scanResult.containsKey('pdfUri') ||
           scanResult['pdfUri'] == null) {
-        print('[DOC_SCAN] Invalid scan result: $scanResult');
+        debugPrint('[DOC_SCAN] Invalid scan result: $scanResult');
         throw Exception('Invalid scan result - no PDF generated');
       }
 
-      print('[DOC_SCAN] PDF URI: ${scanResult['pdfUri']}');
+      debugPrint('[DOC_SCAN] PDF URI: ${scanResult['pdfUri']}');
       final file = await resolveFlutterDocScannerPdfFile(
-          scanResult['pdfUri'] as String?);
-      print('[DOC_SCAN] Resolved file: ${file?.path}');
+        scanResult['pdfUri'] as String?,
+      );
+      debugPrint('[DOC_SCAN] Resolved file: ${file?.path}');
 
       if (file == null || !await isReadablePdfFile(file)) {
-        print('[DOC_SCAN] File validation failed');
+        debugPrint('[DOC_SCAN] File validation failed');
         throw Exception('Invalid or missing PDF file');
       }
 
       final fileSize = await file.length();
-      print('[DOC_SCAN] File size: $fileSize bytes');
+      debugPrint('[DOC_SCAN] File size: $fileSize bytes');
 
       if (fileSize > _maxFileSize) {
         throw Exception('File size exceeds 5MB limit');
@@ -4711,7 +5436,7 @@ class _ClockInPageState extends State<ClockInPage>
         throw Exception('Scanned file appears too small/unclear');
       }
 
-      print('[DOC_SCAN] Saving to database...');
+      debugPrint('[DOC_SCAN] Saving to database...');
       await DatabaseHelper().insertLearnerDocument({
         'learner_id': learnerId,
         'documentName': documentName,
@@ -4721,7 +5446,7 @@ class _ClockInPageState extends State<ClockInPage>
         'synced': 0,
       });
 
-      print('[DOC_SCAN] Document saved successfully');
+      debugPrint('[DOC_SCAN] Document saved successfully');
       if (!mounted) return false;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -4731,15 +5456,15 @@ class _ClockInPageState extends State<ClockInPage>
       );
       return true;
     } catch (e, stackTrace) {
-      print('[DOC_SCAN] Error occurred: $e');
-      print('[DOC_SCAN] Stack trace: $stackTrace');
+      debugPrint('[DOC_SCAN] Error occurred: $e');
+      debugPrint('[DOC_SCAN] Stack trace: $stackTrace');
 
       // Close loading dialog if it's still open
       if (mounted) {
         try {
           Navigator.of(context).pop();
         } catch (popError) {
-          print('[DOC_SCAN] Error closing dialog: $popError');
+          debugPrint('[DOC_SCAN] Error closing dialog: $popError');
         }
       }
 
@@ -4844,10 +5569,7 @@ class _ClockInPageState extends State<ClockInPage>
                 ),
                 child: Text(
                   technicalError,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontFamily: 'monospace',
-                  ),
+                  style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
                 ),
               ),
             ],
@@ -4916,9 +5638,10 @@ class _ClockInPageState extends State<ClockInPage>
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text(_isInitializing
-                ? 'Sensor is initializing...'
-                : 'Sensor not ready.')),
+          content: Text(
+            _isInitializing ? 'Sensor is initializing...' : 'Sensor not ready.',
+          ),
+        ),
       );
       return;
     }
@@ -4936,16 +5659,19 @@ class _ClockInPageState extends State<ClockInPage>
       return;
     }
 
-    final existingAttendance = await DatabaseHelper()
-        .getAttendanceForDay(learnerId, _getCurrentDateString());
+    final existingAttendance = await DatabaseHelper().getAttendanceForDay(
+      learnerId,
+      _getCurrentDateString(),
+    );
     if (!mounted) return;
     if (!context.mounted) return;
     if (existingAttendance == null ||
         existingAttendance['clock_in_time'] == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-            content: Text('Please clock in first'),
-            backgroundColor: Colors.orange),
+          content: Text('Please clock in first'),
+          backgroundColor: Colors.orange,
+        ),
       );
       return;
     }
@@ -4953,8 +5679,9 @@ class _ClockInPageState extends State<ClockInPage>
     // Show clocking days popup before proceeding
     await _showClockingDaysPopup(learnerId, 'out');
 
-    final templates =
-        await DatabaseHelper().getAllTemplates(int.parse(learnerId));
+    final templates = await DatabaseHelper().getAllTemplates(
+      int.parse(learnerId),
+    );
     final scanner = await _detectScanner();
 
     if (!mounted) return;
@@ -4996,7 +5723,8 @@ class _ClockInPageState extends State<ClockInPage>
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-              'This learner\'s fingerprint is enrolled on ZKTeco. Please use the ZKTeco scanner or re-enroll on Futronic for this learner.'),
+            'This learner\'s fingerprint is enrolled on ZKTeco. Please use the ZKTeco scanner or re-enroll on Futronic for this learner.',
+          ),
           backgroundColor: Colors.orange,
         ),
       );
@@ -5009,7 +5737,8 @@ class _ClockInPageState extends State<ClockInPage>
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-              'This learner\'s fingerprint is enrolled on Futronic. Please use the Futronic scanner or re-enroll on ZKTeco for this learner.'),
+            'This learner\'s fingerprint is enrolled on Futronic. Please use the Futronic scanner or re-enroll on ZKTeco for this learner.',
+          ),
           backgroundColor: Colors.orange,
         ),
       );
@@ -5048,8 +5777,9 @@ class _ClockInPageState extends State<ClockInPage>
       }
 
       if (enrolled == true) {
-        final refreshed =
-            await DatabaseHelper().getAllTemplates(int.parse(learnerId));
+        final refreshed = await DatabaseHelper().getAllTemplates(
+          int.parse(learnerId),
+        );
         final hasNew =
             (refreshed['zkteco_left_template']?.isNotEmpty ?? false) ||
                 (refreshed['zkteco_right_template']?.isNotEmpty ?? false) ||
@@ -5085,17 +5815,19 @@ class _ClockInPageState extends State<ClockInPage>
     if (scanner == 'futronic') {
       if (hasFutLeft && hasFutRight) {
         guidance = 'Place either thumb on Futronic scanner for clock-out...';
-      } else if (hasFutLeft)
+      } else if (hasFutLeft) {
         guidance = 'Place LEFT thumb on Futronic scanner for clock-out...';
-      else if (hasFutRight)
+      } else if (hasFutRight) {
         guidance = 'Place RIGHT thumb on Futronic scanner for clock-out...';
+      }
     } else if (scanner == 'zkteco') {
       if (hasZkLeft && hasZkRight) {
         guidance = 'Place either thumb on ZKTeco scanner for clock-out...';
-      } else if (hasZkLeft)
+      } else if (hasZkLeft) {
         guidance = 'Place LEFT thumb on ZKTeco scanner for clock-out...';
-      else if (hasZkRight)
+      } else if (hasZkRight) {
         guidance = 'Place RIGHT thumb on ZKTeco scanner for clock-out...';
+      }
     }
     _showProgressDialog(guidance);
 
@@ -5107,7 +5839,8 @@ class _ClockInPageState extends State<ClockInPage>
       } else if (scanner == 'futronic') {
         try {
           debugPrint(
-              '[CLOCK_OUT] Attempting Futronic verification for learner $learnerId');
+            '[CLOCK_OUT] Attempting Futronic verification for learner $learnerId',
+          );
           // Capture once, compare both left/right templates if available
           final leftTemplate = templates['futronic_left_template'];
           final rightTemplate = templates['futronic_right_template'];
@@ -5163,7 +5896,8 @@ class _ClockInPageState extends State<ClockInPage>
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-                'No fingerprint scanner detected. Please connect a scanner.'),
+              'No fingerprint scanner detected. Please connect a scanner.',
+            ),
             backgroundColor: Colors.orange,
           ),
         );
@@ -5173,15 +5907,16 @@ class _ClockInPageState extends State<ClockInPage>
       _hideProgressDialog();
       if (match) {
         // GEOFENCING CHECK: Verify user is within 50 meters before allowing clock-out
-        print('[CLOCK_OUT] Fingerprint matched - checking geofence...');
+        debugPrint('[CLOCK_OUT] Fingerprint matched - checking geofence...');
         _showProgressDialog('Checking location...');
 
         bool withinRadius = await _checkLocationAndRadius();
         _hideProgressDialog();
 
         if (!withinRadius) {
-          print(
-              '[CLOCK_OUT] ❌ Geofence check failed - user not within 50 meters');
+          debugPrint(
+            '[CLOCK_OUT] ❌ Geofence check failed - user not within 50 meters',
+          );
           setState(() {
             _isClockingIn[learnerId] = false;
             _currentLearnerIdForClocking = null;
@@ -5190,8 +5925,9 @@ class _ClockInPageState extends State<ClockInPage>
           return;
         }
 
-        print(
-            '[CLOCK_OUT] ✅ Geofence check passed - proceeding with clock-out');
+        debugPrint(
+          '[CLOCK_OUT] ✅ Geofence check passed - proceeding with clock-out',
+        );
 
         final now = _getCurrentTimeString();
         final clockInTime = existingAttendance['clock_in_time'].toString();
@@ -5201,18 +5937,22 @@ class _ClockInPageState extends State<ClockInPage>
         Position? position;
         try {
           position = await Geolocator.getCurrentPosition(
-            desiredAccuracy: LocationAccuracy.high,
-            timeLimit: const Duration(seconds: 20), // Increased timeout
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              timeLimit: Duration(seconds: 20), // Increased timeout
+            ),
           );
         } catch (e) {
-          print('[CLOCK_OUT] High accuracy failed, trying cached: $e');
+          debugPrint('[CLOCK_OUT] High accuracy failed, trying cached: $e');
           position = await Geolocator.getLastKnownPosition();
           if (position != null) {
             final age = DateTime.now().difference(position.timestamp);
             if (age.inMinutes > 5) {
               position = await Geolocator.getCurrentPosition(
-                desiredAccuracy: LocationAccuracy.medium,
-                timeLimit: const Duration(seconds: 15),
+                locationSettings: const LocationSettings(
+                  accuracy: LocationAccuracy.medium,
+                  timeLimit: Duration(seconds: 15),
+                ),
               );
             }
           }
@@ -5237,27 +5977,30 @@ class _ClockInPageState extends State<ClockInPage>
         };
 
         // Try to sync to server first
-        print('[CLOCK_OUT] Starting sync for clock-out...');
-        print(
-            '[CLOCK_OUT] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)');
+        debugPrint('[CLOCK_OUT] Starting sync for clock-out...');
+        debugPrint(
+          '[CLOCK_OUT] Location: ${position.latitude}, ${position.longitude} (accuracy: ${position.accuracy}m)',
+        );
 
         bool synced = false;
 
         // Check if online - if so, try immediate sync first
         if (_isConnected) {
-          print('[CLOCK_OUT] Online - attempting immediate server sync...');
+          debugPrint(
+            '[CLOCK_OUT] Online - attempting immediate server sync...',
+          );
           try {
             synced = await syncSingleClockOut(attendance);
-            print('[CLOCK_OUT] Immediate sync result: $synced');
+            debugPrint('[CLOCK_OUT] Immediate sync result: $synced');
           } catch (e) {
-            print('[CLOCK_OUT] Immediate sync failed: $e');
+            debugPrint('[CLOCK_OUT] Immediate sync failed: $e');
             synced = false;
           }
         }
 
         // If immediate sync failed or offline, use queue as fallback
         if (!synced) {
-          print('[CLOCK_OUT] Using queue fallback for sync...');
+          debugPrint('[CLOCK_OUT] Using queue fallback for sync...');
           final completer = Completer<bool>();
           await _addToRequestQueue({
             'type': 'clock_out',
@@ -5267,13 +6010,15 @@ class _ClockInPageState extends State<ClockInPage>
           });
 
           synced = await completer.future;
-          print('[CLOCK_OUT] Queue sync result: $synced');
+          debugPrint('[CLOCK_OUT] Queue sync result: $synced');
         }
 
-        print('[CLOCK_OUT] Final sync result: $synced');
+        debugPrint('[CLOCK_OUT] Final sync result: $synced');
 
         if (synced) {
-          print('[CLOCK_OUT] Sync SUCCESS - updating local DB with synced=1');
+          debugPrint(
+            '[CLOCK_OUT] Sync SUCCESS - updating local DB with synced=1',
+          );
           // Sync successful - update local database with synced=1
           final updatedAttendance = {
             'clock_out_time': now,
@@ -5281,17 +6026,22 @@ class _ClockInPageState extends State<ClockInPage>
             'synced': 1, // Mark as synced
           };
           await DatabaseHelper().updateClocking(
-              existingAttendance['clocking_id'], updatedAttendance);
+            existingAttendance['clocking_id'],
+            updatedAttendance,
+          );
           // UI already updated above, just show sync success message
           if (!mounted) return;
           if (!context.mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-                content: Text('Clock-out synced to server!'),
-                backgroundColor: Colors.blue),
+              content: Text('Clock-out synced to server!'),
+              backgroundColor: Colors.blue,
+            ),
           );
         } else {
-          print('[CLOCK_OUT] Sync FAILED - updating local DB with synced=0');
+          debugPrint(
+            '[CLOCK_OUT] Sync FAILED - updating local DB with synced=0',
+          );
           // Sync failed - update local database with synced=0 for later sync
           final updatedAttendance = {
             'clock_out_time': now,
@@ -5299,15 +6049,17 @@ class _ClockInPageState extends State<ClockInPage>
             'synced': 0, // Mark as not synced
           };
           await DatabaseHelper().updateClocking(
-              existingAttendance['clocking_id'], updatedAttendance);
+            existingAttendance['clocking_id'],
+            updatedAttendance,
+          );
           // UI already updated above, just show offline message
           if (!mounted) return;
           if (!context.mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-                content:
-                    Text('Clock-out saved locally (will sync when online)'),
-                backgroundColor: Colors.orange),
+              content: Text('Clock-out saved locally (will sync when online)'),
+              backgroundColor: Colors.orange,
+            ),
           );
         }
       } else {
@@ -5315,8 +6067,9 @@ class _ClockInPageState extends State<ClockInPage>
         if (!context.mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-              content: Text('Fingerprint does not match!'),
-              backgroundColor: Colors.red),
+            content: Text('Fingerprint does not match!'),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     } catch (e) {
@@ -5325,8 +6078,9 @@ class _ClockInPageState extends State<ClockInPage>
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text('Verification error: $e'),
-            backgroundColor: Colors.red),
+          content: Text('Verification error: $e'),
+          backgroundColor: Colors.red,
+        ),
       );
     } finally {
       setState(() {
@@ -5342,8 +6096,8 @@ class _ClockInPageState extends State<ClockInPage>
     final db = await dbHelper.database;
     final classes = await db.query('class');
     final sites = await db.query('sites');
-    print('Class table contents on init: $classes');
-    print('Sites table contents on init: $sites');
+    debugPrint('Class table contents on init: $classes');
+    debugPrint('Sites table contents on init: $sites');
 
     // Check connectivity first to determine loading strategy
     final isConnected = await _checkConnectivity();
@@ -5351,30 +6105,34 @@ class _ClockInPageState extends State<ClockInPage>
     if (isConnected) {
       // Online mode: Try to sync from server first, fallback to local
       try {
-        print(
-            '[INIT] Online mode - syncing learners from server for classID: ${widget.classID}');
+        debugPrint(
+          '[INIT] Online mode - syncing learners from server for classID: ${widget.classID}',
+        );
         await dbHelper.syncLearnersFromServer(widget.classID);
-        print(
-            '[INIT] Successfully synced learners from server for classID: ${widget.classID}');
+        debugPrint(
+          '[INIT] Successfully synced learners from server for classID: ${widget.classID}',
+        );
       } catch (e) {
-        print('[INIT] Failed to sync learners from server: $e');
-        print('[INIT] Falling back to local database');
+        debugPrint('[INIT] Failed to sync learners from server: $e');
+        debugPrint('[INIT] Falling back to local database');
         // Continue with local data even if sync fails
       }
 
       // Sync unsynced learner profiles
-      print('[INIT] Syncing unsynced learner profiles...');
+      debugPrint('[INIT] Syncing unsynced learner profiles...');
       await dbHelper.syncUnsyncedLearnerProfiles();
-      print('[INIT] Learner profile sync completed');
+      debugPrint('[INIT] Learner profile sync completed');
 
       // CRITICAL FIX: Sync ALL offline records from previous days when coming online
       // This ensures previous day's records are uploaded before allowing new clock-ins
-      print('[INIT] Checking for offline records from previous days...');
+      debugPrint('[INIT] Checking for offline records from previous days...');
       await _syncOfflineClockIns(showMessages: false);
-      print('[INIT] Offline records sync completed');
+      debugPrint('[INIT] Offline records sync completed');
     } else {
       // Offline mode: Load only from local database
-      print('[INIT] Offline mode - loading learners from local database only');
+      debugPrint(
+        '[INIT] Offline mode - loading learners from local database only',
+      );
     }
 
     await _loadLearnersFromLocalDatabase();
@@ -5410,13 +6168,14 @@ class _ClockInPageState extends State<ClockInPage>
           _siteLat = double.tryParse(result.first['latitude'].toString());
           _siteLon = double.tryParse(result.first['longitude'].toString());
         });
-        print('[INIT] Fetched site coordinates: $_siteLat, $_siteLon');
+        debugPrint('[INIT] Fetched site coordinates: $_siteLat, $_siteLon');
       } else {
-        print(
-            '[INIT] No site coordinates found for classID: ${widget.classID}');
+        debugPrint(
+          '[INIT] No site coordinates found for classID: ${widget.classID}',
+        );
       }
     } catch (e) {
-      print('[INIT] Error fetching site coordinates: $e');
+      debugPrint('[INIT] Error fetching site coordinates: $e');
     }
   }
 
@@ -5426,7 +6185,8 @@ class _ClockInPageState extends State<ClockInPage>
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-              'You have $unsyncedCount offline record(s) that need to be synced. Tap the sync button to upload them.'),
+            'You have $unsyncedCount offline record(s) that need to be synced. Tap the sync button to upload them.',
+          ),
           backgroundColor: Colors.orange,
           duration: const Duration(seconds: 5),
           action: SnackBarAction(
@@ -5459,20 +6219,23 @@ class _ClockInPageState extends State<ClockInPage>
     // await _syncOfflineClockIns();
 
     debugPrint(
-        '[FETCH] ========== FETCHING CLOCKING DATA FROM SERVER ==========');
+      '[FETCH] ========== FETCHING CLOCKING DATA FROM SERVER ==========',
+    );
     debugPrint('[FETCH] ClassID: ${widget.classID}');
     debugPrint('[FETCH] This will ONLY sync existing server records for TODAY');
     debugPrint(
-        '[FETCH] NO new clock-ins will be created - only displaying synced data');
+      '[FETCH] NO new clock-ins will be created - only displaying synced data',
+    );
 
     // Sync clocking data from server for this class only (current day)
     try {
       final syncService = SyncService();
       await syncService.syncClassClockingFromServer(widget.classID);
-      print(
-          '[FETCH] ✅ Synced CURRENT DAY clocking data from server for classID: ${widget.classID}');
+      debugPrint(
+        '[FETCH] ✅ Synced CURRENT DAY clocking data from server for classID: ${widget.classID}',
+      );
     } catch (e) {
-      print('[FETCH] ❌ Error syncing class clocking from server: $e');
+      debugPrint('[FETCH] ❌ Error syncing class clocking from server: $e');
     }
 
     // Reload local data to reflect the synced records (CURRENT DAY ONLY)
@@ -5484,7 +6247,7 @@ class _ClockInPageState extends State<ClockInPage>
   Future<void> _syncOfflineClockIns({bool showMessages = false}) async {
     // Check connectivity first
     if (!_isConnected) {
-      print('[SYNC] No internet connection - skipping offline sync');
+      debugPrint('[SYNC] No internet connection - skipping offline sync');
       // No UI notification - this runs automatically in background
       return;
     }
@@ -5499,16 +6262,16 @@ class _ClockInPageState extends State<ClockInPage>
     );
 
     if (offlineRecords.isEmpty) {
-      print('[SYNC] No offline records to sync');
+      debugPrint('[SYNC] No offline records to sync');
       // No UI notification - user didn't trigger this manually
       return;
     }
 
-    print('Found ${offlineRecords.length} offline records to sync');
+    debugPrint('Found ${offlineRecords.length} offline records to sync');
 
     // If many records (>10), use bulk sync. Otherwise sync individually for better error handling
     if (offlineRecords.length > 10) {
-      print('[SYNC] Using BULK sync for ${offlineRecords.length} records');
+      debugPrint('[SYNC] Using BULK sync for ${offlineRecords.length} records');
       try {
         final syncService = SyncService();
         await syncService.syncClockingDataToServer();
@@ -5525,12 +6288,16 @@ class _ClockInPageState extends State<ClockInPage>
         }
         return;
       } catch (e) {
-        print('[SYNC] Bulk sync failed: $e, falling back to individual sync');
+        debugPrint(
+          '[SYNC] Bulk sync failed: $e, falling back to individual sync',
+        );
         // Fall through to individual sync if bulk fails
       }
     }
 
-    print('[SYNC] Using INDIVIDUAL sync for ${offlineRecords.length} records');
+    debugPrint(
+      '[SYNC] Using INDIVIDUAL sync for ${offlineRecords.length} records',
+    );
 
     int successCount = 0;
     int failureCount = 0;
@@ -5544,7 +6311,7 @@ class _ClockInPageState extends State<ClockInPage>
         final clockDate = record['clock_date']?.toString() ?? '';
         final clockingId = record['clocking_id'];
 
-        print('Attempting to sync offline record for $learnerId');
+        debugPrint('Attempting to sync offline record for $learnerId');
 
         bool synced = false;
 
@@ -5563,7 +6330,7 @@ class _ClockInPageState extends State<ClockInPage>
             'user_accuracy': record['user_accuracy']?.toString() ?? '10.0',
           };
 
-          print('Syncing clock-in for $learnerId');
+          debugPrint('Syncing clock-in for $learnerId');
           synced = await syncSingleClockIn(attendance);
         }
         // If it's a clock-out record (has both clock_in_time and clock_out_time)
@@ -5581,7 +6348,7 @@ class _ClockInPageState extends State<ClockInPage>
             'user_accuracy': record['user_accuracy']?.toString() ?? '10.0',
           };
 
-          print('Syncing clock-out for $learnerId');
+          debugPrint('Syncing clock-out for $learnerId');
           synced = await syncSingleClockOut(attendance);
         }
 
@@ -5593,15 +6360,16 @@ class _ClockInPageState extends State<ClockInPage>
             where: 'clocking_id = ?',
             whereArgs: [clockingId],
           );
-          print(
-              'Successfully synced offline record for $learnerId (ID: $clockingId)');
+          debugPrint(
+            'Successfully synced offline record for $learnerId (ID: $clockingId)',
+          );
           successCount++;
         } else {
-          print('Failed to sync offline record for $learnerId');
+          debugPrint('Failed to sync offline record for $learnerId');
           failureCount++;
         }
       } catch (e) {
-        print('Error syncing offline record: $e');
+        debugPrint('Error syncing offline record: $e');
         failureCount++;
       }
     }
@@ -5610,9 +6378,9 @@ class _ClockInPageState extends State<ClockInPage>
     if (successCount > 0) {
       try {
         await dbHelper.cleanupOldClockingRecords();
-        print('Cleaned up old records after sync');
+        debugPrint('Cleaned up old records after sync');
       } catch (e) {
-        print('Error cleaning up after sync: $e');
+        debugPrint('Error cleaning up after sync: $e');
       }
     }
 
@@ -5620,20 +6388,27 @@ class _ClockInPageState extends State<ClockInPage>
     if (mounted && showMessages) {
       if (successCount > 0 && failureCount == 0) {
         FingerprintErrorHandler.showSuccess(
-            context, 'Synced $successCount offline record(s)',
-            duration: const Duration(seconds: 2));
+          context,
+          'Synced $successCount offline record(s)',
+          duration: const Duration(seconds: 2),
+        );
       } else if (successCount > 0 && failureCount > 0) {
         FingerprintErrorHandler.showInfo(
-            context, 'Synced $successCount, $failureCount failed',
-            duration: const Duration(seconds: 3));
+          context,
+          'Synced $successCount, $failureCount failed',
+          duration: const Duration(seconds: 3),
+        );
       } else if (successCount == 0 && failureCount > 0) {
         FingerprintErrorHandler.showError(
-            context, 'Failed to sync $failureCount offline record(s)');
+          context,
+          'Failed to sync $failureCount offline record(s)',
+        );
       }
     } else if (successCount > 0) {
       // Silent background sync - just log
-      print(
-          '[SYNC] ✅ Background sync completed: $successCount synced, $failureCount failed');
+      debugPrint(
+        '[SYNC] ✅ Background sync completed: $successCount synced, $failureCount failed',
+      );
     }
   }
 
@@ -5681,7 +6456,7 @@ class _ClockInPageState extends State<ClockInPage>
         _filterLearners();
       });
     } catch (e) {
-      print('Error refreshing data: $e');
+      debugPrint('Error refreshing data: $e');
     }
   }
 
@@ -5696,38 +6471,49 @@ class _ClockInPageState extends State<ClockInPage>
       final db = await dbHelper.database;
 
       // Check if any learners exist in this class at all
-      final classCheck = await db.query('learnerdetails',
-          where: 'CAST(classID AS TEXT) = ?',
-          whereArgs: [normalizeClassId(widget.classID)]);
+      final classCheck = await db.query(
+        'learnerdetails',
+        where: 'CAST(classID AS TEXT) = ?',
+        whereArgs: [normalizeClassId(widget.classID)],
+      );
       debugPrint(
-          '[LOAD] Total learners in class ${widget.classID}: ${classCheck.length}');
+        '[LOAD] Total learners in class ${widget.classID}: ${classCheck.length}',
+      );
 
       if (classCheck.isEmpty) {
         debugPrint('[LOAD] ❌ No learners found in class ${widget.classID}');
         debugPrint('[LOAD] Available classes in database:');
         final allClasses = await db.rawQuery(
-            'SELECT DISTINCT classID FROM learnerdetails ORDER BY classID');
+          'SELECT DISTINCT classID FROM learnerdetails ORDER BY classID',
+        );
         for (var classData in allClasses.take(10)) {
           debugPrint(
-              '[LOAD]   - Class: ${classData['classID']} (type: ${classData['classID'].runtimeType})');
+            '[LOAD]   - Class: ${classData['classID']} (type: ${classData['classID'].runtimeType})',
+          );
         }
 
         // Try to create test learners for offline functionality
         debugPrint(
-            '[LOAD] 🔄 Attempting to create test learners for offline functionality...');
+          '[LOAD] 🔄 Attempting to create test learners for offline functionality...',
+        );
         try {
           await dbHelper.ensureClassDataExists(widget.classID);
-          await dbHelper.ensureTestLearnersExist(widget.classID,
-              learnerCount: 5);
+          await dbHelper.ensureTestLearnersExist(
+            widget.classID,
+            learnerCount: 5,
+          );
 
           // Retry loading after creating test data
-          final retryCheck = await db.query('learnerdetails',
-              where: 'CAST(classID AS TEXT) = ?',
-              whereArgs: [normalizeClassId(widget.classID)]);
+          final retryCheck = await db.query(
+            'learnerdetails',
+            where: 'CAST(classID AS TEXT) = ?',
+            whereArgs: [normalizeClassId(widget.classID)],
+          );
 
           if (retryCheck.isNotEmpty) {
             debugPrint(
-                '[LOAD] ✅ Successfully created ${retryCheck.length} test learners, retrying load...');
+              '[LOAD] ✅ Successfully created ${retryCheck.length} test learners, retrying load...',
+            );
             // Recursively call this method to load the new test data
             await _loadLearnersFromLocalDatabase();
             return;
@@ -5740,7 +6526,8 @@ class _ClockInPageState extends State<ClockInPage>
 
         if (widget.learners.isNotEmpty) {
           debugPrint(
-              '[LOAD] Using ${widget.learners.length} learners passed from dashboard (offline cache)');
+            '[LOAD] Using ${widget.learners.length} learners passed from dashboard (offline cache)',
+          );
           setState(() {
             _filterLearners();
           });
@@ -5758,7 +6545,8 @@ class _ClockInPageState extends State<ClockInPage>
           await dbHelper.getLearnersWithClockingData(widget.classID);
 
       debugPrint(
-          '[LOAD] Found ${learnersWithClockingData.length} learners for classID: ${widget.classID}');
+        '[LOAD] Found ${learnersWithClockingData.length} learners for classID: ${widget.classID}',
+      );
 
       setState(() {
         widget.learners.clear();
@@ -5778,7 +6566,8 @@ class _ClockInPageState extends State<ClockInPage>
             clockInTimes[learnerId] = clockInTime;
             clockedInCount++;
             debugPrint(
-                '[LOAD] Learner $learnerId ($learnerName) - Clocked IN at $clockInTime');
+              '[LOAD] Learner $learnerId ($learnerName) - Clocked IN at $clockInTime',
+            );
           }
           if (clockOutTime.isNotEmpty &&
               clockOutTime != 'N/A' &&
@@ -5786,7 +6575,8 @@ class _ClockInPageState extends State<ClockInPage>
             clockOutTimes[learnerId] = clockOutTime;
             clockedOutCount++;
             debugPrint(
-                '[LOAD] Learner $learnerId ($learnerName) - Clocked OUT at $clockOutTime');
+              '[LOAD] Learner $learnerId ($learnerName) - Clocked OUT at $clockOutTime',
+            );
           }
           if (contactTime.isNotEmpty &&
               contactTime != 'N/A' &&
@@ -5824,7 +6614,7 @@ class _ClockInPageState extends State<ClockInPage>
         SnackBar(
           content: Text('Error loading offline learners: $e'),
           backgroundColor: Colors.red,
-          duration: Duration(seconds: 5),
+          duration: const Duration(seconds: 5),
         ),
       );
 
@@ -5840,8 +6630,9 @@ class _ClockInPageState extends State<ClockInPage>
   Future<void> _loadAllLearnersFromLocalDatabase() async {
     try {
       final dbHelper = DatabaseHelper();
-      final allLearnersData =
-          await dbHelper.getLearnersWithAllClockingData(widget.classID);
+      final allLearnersData = await dbHelper.getLearnersWithAllClockingData(
+        widget.classID,
+      );
 
       setState(() {
         widget.learners.clear();
@@ -5905,14 +6696,18 @@ class _ClockInPageState extends State<ClockInPage>
     } catch (e) {
       if (!mounted) return;
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Error loading all learners: $e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Error loading all learners: $e')));
     }
   }
 
   double _calculateDistance(
-      double lat1, double lon1, double lat2, double lon2) {
+    double lat1,
+    double lon1,
+    double lat2,
+    double lon2,
+  ) {
     const double R = 6371e3; // Earth radius in meters
     final double phi1 = lat1 * math.pi / 180;
     final double phi2 = lat2 * math.pi / 180;
@@ -5938,7 +6733,8 @@ class _ClockInPageState extends State<ClockInPage>
       // Update the state if it's different
       if (mounted && _isConnected != isConnected) {
         debugPrint(
-            '[CONNECTIVITY] Updating _isConnected state to: $isConnected');
+          '[CONNECTIVITY] Updating _isConnected state to: $isConnected',
+        );
         setState(() {
           _isConnected = isConnected;
         });
@@ -5960,7 +6756,7 @@ class _ClockInPageState extends State<ClockInPage>
       );
       return result.first['count'] as int;
     } catch (e) {
-      print('Error getting unsynced count: $e');
+      debugPrint('Error getting unsynced count: $e');
       return 0;
     }
   }
@@ -6122,84 +6918,27 @@ class _ClockInPageState extends State<ClockInPage>
         backgroundColor: Colors.transparent,
         foregroundColor: Colors.black,
         actions: [
+          // 1. Biometric sync → Gendac intent
           IconButton(
-            icon: const Icon(Icons.sync, color: Colors.orange),
-            onPressed: _isConnected
-                ? () async {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Syncing offline data...'),
-                        backgroundColor: Colors.blue,
-                      ),
-                    );
-                    await _syncOfflineClockIns(showMessages: true);
-                    await _loadLearnersFromLocalDatabase();
-                  }
-                : null,
-            tooltip: 'Sync Clock-ins',
+            icon: Icon(Icons.sync,
+                color: _isGendacBusy ? Colors.grey : Colors.deepOrange),
+            onPressed: _isGendacBusy ? null : _sendGendacSync,
+            tooltip: 'Biometric Sync (Gendac)',
           ),
+          // 2. Biometric clock-in/out → opens GendacBiometricPage
           IconButton(
-            icon: const Icon(Icons.description, color: Colors.teal),
-            onPressed: _isConnected
-                ? () async {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Syncing unsynced documents...'),
-                        backgroundColor: Colors.blue,
-                      ),
-                    );
-                    await _syncAllUnsyncedDocuments();
-                  }
-                : null,
-            tooltip: 'Sync Docs',
+            icon: Icon(Icons.fingerprint,
+                color: _isGendacBusy ? Colors.grey : Colors.deepPurple),
+            onPressed: _isGendacBusy ? null : _startGendacScan,
+            tooltip: 'Biometric Clock-In/Out',
           ),
-          IconButton(
-            icon: const Icon(Icons.download, color: Colors.green),
-            onPressed: _isConnected
-                ? () async {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content:
-                            Text('Syncing current day records from server...'),
-                        backgroundColor: Colors.blue,
-                      ),
-                    );
-                    try {
-                      final syncService = SyncService();
-                      await syncService
-                          .syncClassClockingFromServer(widget.classID);
-                      await _loadAllLearnersFromLocalDatabase();
-                      if (mounted) {
-                        if (!context.mounted) return;
-                        FingerprintErrorHandler.showSuccess(
-                            context, 'Current day records synced from server!');
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        if (!context.mounted) return;
-                        FingerprintErrorHandler.showError(context,
-                            'Failed to sync current day records from server');
-                      }
-                    }
-                  }
-                : null,
-            tooltip: 'Pull Server Records',
-          ),
+          // 3. Refresh learners from server
           Builder(
             builder: (context) {
-              debugPrint('[BUTTON] Refresh button enabled: $_isConnected');
               return IconButton(
                 icon: const Icon(Icons.refresh, color: Colors.orange),
                 onPressed: _isConnected
                     ? () async {
-                        debugPrint(
-                            '[BUTTON] ========================================');
-                        debugPrint(
-                            '[BUTTON] REFRESH BUTTON PRESSED - Starting sync');
-                        debugPrint('[BUTTON] classID: ${widget.classID}');
-                        debugPrint(
-                            '[BUTTON] ========================================');
-
                         if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
@@ -6208,22 +6947,10 @@ class _ClockInPageState extends State<ClockInPage>
                           ),
                         );
                         try {
-                          debugPrint(
-                              '[BUTTON] Creating DatabaseHelper instance...');
-                          final dbHelper = DatabaseHelper();
-                          debugPrint(
-                              '[BUTTON] DatabaseHelper created, calling syncLearnersFromServer...');
-
-                          await dbHelper.syncLearnersFromServer(widget.classID);
-
-                          debugPrint(
-                              '[BUTTON] syncLearnersFromServer completed, loading from local DB...');
+                          await DatabaseHelper()
+                              .syncLearnersFromServer(widget.classID);
                           await _loadLearnersFromLocalDatabase();
-                          debugPrint(
-                              '[BUTTON] _loadLearnersFromLocalDatabase completed');
-
-                          if (mounted) {
-                            if (!context.mounted) return;
+                          if (mounted && context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
                                 content: Text('Learners synced successfully'),
@@ -6231,13 +6958,8 @@ class _ClockInPageState extends State<ClockInPage>
                               ),
                             );
                           }
-                        } catch (e, stackTrace) {
-                          debugPrint('[BUTTON] !!!!! EXCEPTION CAUGHT !!!!!');
-                          debugPrint('[BUTTON] Error: $e');
-                          debugPrint('[BUTTON] Stack trace: $stackTrace');
-
-                          if (mounted) {
-                            if (!context.mounted) return;
+                        } catch (e) {
+                          if (mounted && context.mounted) {
                             FingerprintErrorHandler.showError(
                                 context, 'Sync failed: $e');
                           }
@@ -6248,42 +6970,109 @@ class _ClockInPageState extends State<ClockInPage>
               );
             },
           ),
-          IconButton(
-            icon: const Icon(Icons.info_outline),
-            onPressed: () {
-              _showQueueStatus();
+          // 4. Overflow menu — less-used actions
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert),
+            tooltip: 'More',
+            onSelected: (value) async {
+              switch (value) {
+                case 'sync_clockins':
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text('Syncing offline clock-ins...'),
+                      backgroundColor: Colors.blue));
+                  await _syncOfflineClockIns(showMessages: true);
+                  await _loadLearnersFromLocalDatabase();
+                  break;
+                case 'sync_docs':
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text('Syncing documents...'),
+                      backgroundColor: Colors.blue));
+                  await _syncAllUnsyncedDocuments();
+                  break;
+                case 'pull_server':
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text('Pulling today\'s records from server...'),
+                      backgroundColor: Colors.blue));
+                  try {
+                    await SyncService()
+                        .syncClassClockingFromServer(widget.classID);
+                    await _loadAllLearnersFromLocalDatabase();
+                    if (mounted) {
+                      FingerprintErrorHandler.showSuccess(
+                          context, 'Records pulled from server!');
+                    }
+                  } catch (e) {
+                    if (mounted) {
+                      FingerprintErrorHandler.showError(
+                          context, 'Pull failed: $e');
+                    }
+                  }
+                  break;
+                case 'queue_status':
+                  _showQueueStatus();
+                  break;
+                case 'signature':
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => SignatureGeofenceClockInPage(
+                        classID: widget.classID,
+                        learners: List.from(widget.learners),
+                      ),
+                    ),
+                  );
+                  break;
+                case 'mtl_session':
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => MtlSessionClockInPage(
+                        classID: widget.classID,
+                        learners: List.from(widget.learners),
+                      ),
+                    ),
+                  );
+                  break;
+              }
             },
-            tooltip: 'View Sync Queue Status',
-          ),
-          IconButton(
-            icon: const Icon(Icons.edit, color: Colors.blue),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => BackupClockInPage(
-                    classID: widget.classID,
-                    learners: widget.learners,
-                  ),
-                ),
-              );
-            },
-            tooltip: 'Backup Clock-In (Face + Signature)',
-          ),
-          IconButton(
-            icon: const Icon(Icons.draw, color: Colors.purple),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => SignatureGeofenceClockInPage(
-                    classID: widget.classID,
-                    learners: List.from(widget.learners),
-                  ),
-                ),
-              );
-            },
-            tooltip: 'Signature + Geofence Clock-In',
+            itemBuilder: (_) => [
+              const PopupMenuItem(
+                  value: 'sync_clockins',
+                  child: ListTile(
+                      dense: true,
+                      leading: Icon(Icons.sync, color: Colors.orange),
+                      title: Text('Sync offline clock-ins'))),
+              const PopupMenuItem(
+                  value: 'sync_docs',
+                  child: ListTile(
+                      dense: true,
+                      leading: Icon(Icons.description, color: Colors.teal),
+                      title: Text('Sync documents'))),
+              const PopupMenuItem(
+                  value: 'pull_server',
+                  child: ListTile(
+                      dense: true,
+                      leading: Icon(Icons.download, color: Colors.green),
+                      title: Text('Pull server records'))),
+              const PopupMenuItem(
+                  value: 'queue_status',
+                  child: ListTile(
+                      dense: true,
+                      leading: Icon(Icons.info_outline),
+                      title: Text('Sync queue status'))),
+              const PopupMenuItem(
+                  value: 'signature',
+                  child: ListTile(
+                      dense: true,
+                      leading: Icon(Icons.draw, color: Colors.purple),
+                      title: Text('Signature + Geofence'))),
+              const PopupMenuItem(
+                  value: 'mtl_session',
+                  child: ListTile(
+                      dense: true,
+                      leading: Icon(Icons.verified_user, color: Colors.blue),
+                      title: Text('MTL Session Clock-In'))),
+            ],
           ),
         ],
       ),
@@ -6298,7 +7087,9 @@ class _ClockInPageState extends State<ClockInPage>
                 Text(
                   'Class Information for ${widget.classID}',
                   style: const TextStyle(
-                      fontSize: 22, fontWeight: FontWeight.bold),
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
                 const SizedBox(height: 16),
                 const Text(
@@ -6314,7 +7105,9 @@ class _ClockInPageState extends State<ClockInPage>
                     // GPS Status Chip
                     Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 8),
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
                       decoration: BoxDecoration(
                         color: _currentGpsAccuracy == null
                             ? Colors.grey.withOpacity(0.1)
@@ -6379,8 +7172,11 @@ class _ClockInPageState extends State<ClockInPage>
                             ),
                           ),
                           const SizedBox(width: 8),
-                          const Icon(Icons.refresh,
-                              size: 16, color: Colors.grey),
+                          const Icon(
+                            Icons.refresh,
+                            size: 16,
+                            color: Colors.grey,
+                          ),
                         ],
                       ),
                     ),
@@ -6390,7 +7186,9 @@ class _ClockInPageState extends State<ClockInPage>
                       borderRadius: BorderRadius.circular(8),
                       child: Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 8),
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
                         decoration: BoxDecoration(
                           color: _isSensorConnected
                               ? Colors.green.withOpacity(0.1)
@@ -6474,13 +7272,18 @@ class _ClockInPageState extends State<ClockInPage>
                           ),
                           child: Row(
                             children: [
-                              const Icon(Icons.warning,
-                                  color: Colors.orange, size: 16),
+                              const Icon(
+                                Icons.warning,
+                                color: Colors.orange,
+                                size: 16,
+                              ),
                               const SizedBox(width: 8),
                               Text(
                                 '${snapshot.data} offline record(s) waiting to sync',
                                 style: const TextStyle(
-                                    color: Colors.orange, fontSize: 14),
+                                  color: Colors.orange,
+                                  fontSize: 14,
+                                ),
                               ),
                             ],
                           ),
@@ -6536,16 +7339,20 @@ class _ClockInPageState extends State<ClockInPage>
                             child: Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                Icon(Icons.person_off,
-                                    size: 64, color: Colors.grey.shade300),
+                                Icon(
+                                  Icons.person_off,
+                                  size: 64,
+                                  color: Colors.grey.shade300,
+                                ),
                                 const SizedBox(height: 16),
                                 Text(
                                   _searchQuery.isEmpty
                                       ? 'No learners found for this class'
                                       : 'No learners match your search',
                                   style: TextStyle(
-                                      color: Colors.grey.shade500,
-                                      fontSize: 16),
+                                    color: Colors.grey.shade500,
+                                    fontSize: 16,
+                                  ),
                                 ),
                               ],
                             ),
@@ -6583,12 +7390,18 @@ class _ClockInPageState extends State<ClockInPage>
                                     cells: [
                                       DataCell(Text(name)),
                                       DataCell(Text(surname)),
-                                      DataCell(Text(
+                                      DataCell(
+                                        Text(
                                           learner['IDNumber']?.toString() ??
-                                              'N/A')),
+                                              'N/A',
+                                        ),
+                                      ),
                                       // Fingerprint status column
-                                      DataCell(_buildFingerprintStatusIndicator(
-                                          learnerId)),
+                                      DataCell(
+                                        _buildFingerprintStatusIndicator(
+                                          learnerId,
+                                        ),
+                                      ),
                                       // Clock In column
                                       DataCell(
                                         clockInTime.isEmpty
@@ -6599,7 +7412,8 @@ class _ClockInPageState extends State<ClockInPage>
                                                         ? null
                                                         : () =>
                                                             _verifyAndClockIn(
-                                                                learnerId),
+                                                              learnerId,
+                                                            ),
                                                 style: ElevatedButton.styleFrom(
                                                   backgroundColor: Colors.green,
                                                   foregroundColor: Colors.white,
@@ -6609,9 +7423,9 @@ class _ClockInPageState extends State<ClockInPage>
                                             : Text(
                                                 clockInTime,
                                                 style: const TextStyle(
-                                                    color: Colors.green,
-                                                    fontWeight:
-                                                        FontWeight.bold),
+                                                  color: Colors.green,
+                                                  fontWeight: FontWeight.bold,
+                                                ),
                                               ),
                                       ),
                                       // Clock Out column
@@ -6626,7 +7440,8 @@ class _ClockInPageState extends State<ClockInPage>
                                                         ? null
                                                         : () =>
                                                             _verifyAndClockOut(
-                                                                learnerId),
+                                                              learnerId,
+                                                            ),
                                                     style: ElevatedButton
                                                         .styleFrom(
                                                       backgroundColor:
@@ -6634,21 +7449,27 @@ class _ClockInPageState extends State<ClockInPage>
                                                       foregroundColor:
                                                           Colors.white,
                                                     ),
-                                                    child:
-                                                        const Text('Clock Out'),
+                                                    child: const Text(
+                                                      'Clock Out',
+                                                    ),
                                                   )
                                                 : Text(
                                                     clockOutTime,
                                                     style: const TextStyle(
-                                                        color: Colors.red,
-                                                        fontWeight:
-                                                            FontWeight.bold),
+                                                      color: Colors.red,
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                    ),
                                                   )),
                                       ),
                                       // Contact Time column
-                                      DataCell(Text(contactTime.isEmpty
-                                          ? '-'
-                                          : contactTime)),
+                                      DataCell(
+                                        Text(
+                                          contactTime.isEmpty
+                                              ? '-'
+                                              : contactTime,
+                                        ),
+                                      ),
                                       // Sick Note column
                                       DataCell(
                                         ElevatedButton.icon(
@@ -6658,8 +7479,9 @@ class _ClockInPageState extends State<ClockInPage>
                                               MaterialPageRoute(
                                                 builder: (context) =>
                                                     SickNotePage(
-                                                  learnerID:
-                                                      int.parse(learnerId),
+                                                  learnerID: int.parse(
+                                                    learnerId,
+                                                  ),
                                                   learnerName: '$name $surname',
                                                 ),
                                               ),
@@ -6669,8 +7491,9 @@ class _ClockInPageState extends State<ClockInPage>
                                             backgroundColor: Colors.blue[100],
                                           ),
                                           icon: const Icon(
-                                              Icons.medical_services,
-                                              size: 18),
+                                            Icons.medical_services,
+                                            size: 18,
+                                          ),
                                           label: const Text('Sick'),
                                         ),
                                       ),
@@ -6699,9 +7522,10 @@ class _ClockInPageState extends State<ClockInPage>
           Text(
             time.isNotEmpty ? time : '--:--',
             style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-                color: time.isNotEmpty ? color : Colors.grey.shade400),
+              fontSize: 13,
+              fontWeight: FontWeight.bold,
+              color: time.isNotEmpty ? color : Colors.grey.shade400,
+            ),
           ),
         ],
       ),
@@ -6714,9 +7538,10 @@ class _ClockInPageState extends State<ClockInPage>
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2));
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          );
         }
         final templates = snapshot.data ?? {'left': null, 'right': null};
         final hasLeft =
@@ -6746,8 +7571,5 @@ class _RequiredProfileRule {
   final String label;
   final List<String> keys;
 
-  const _RequiredProfileRule({
-    required this.label,
-    required this.keys,
-  });
+  const _RequiredProfileRule({required this.label, required this.keys});
 }

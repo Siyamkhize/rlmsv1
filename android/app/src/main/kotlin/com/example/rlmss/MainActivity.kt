@@ -72,6 +72,8 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.d(TAG, "--- MainActivity onCreate START ---")
+        // A clock-in result from the Gendac app can be the launch intent if the process was recreated.
+        GendacBridge.handleIncomingIntent(this, intent)
         LogHelper.setLevel(Log.VERBOSE)
         LogHelper.setNDKLogLevel(Log.VERBOSE)
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
@@ -81,6 +83,13 @@ class MainActivity : FlutterActivity() {
         
         // Initialize Futronic USB context on main thread with better error handling
         initializeFutronicUsbContext()
+    }
+
+    // The Gendac app returns the ClockInResult by starting this activity again; the activity is
+    // singleTop, so while it is alive the result arrives here instead of onCreate.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        GendacBridge.handleIncomingIntent(this, intent)
     }
 
     private fun initializeFutronicUsbContext() {
@@ -143,6 +152,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        GendacBridge.configure(this, flutterEngine)
         // Copy ML Kit / document-scanner PDFs from content:// URIs to cache (Flutter File API cannot read them).
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.example.rlmss/scanner_pdf")
             .setMethodCallHandler { call, result ->

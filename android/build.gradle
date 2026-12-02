@@ -1,12 +1,12 @@
 buildscript {
-    ext.minSdkVersion = 23  // Required by flutter_doc_scanner (ML Kit document scanner)
+    ext.minSdkVersion = 24  // geolocator_android 4.6.2 requires 24
     repositories {
         google()
         mavenCentral()
     }
     dependencies {
-        classpath 'com.android.tools.build:gradle:8.3.0'
-        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.20"
+        classpath 'com.android.tools.build:gradle:8.11.1'  // AGP 8.11.1 for Java 17 / Flutter 3.47
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.20"  // Compatible with AGP 8.11
     }
 }
 
@@ -17,17 +17,23 @@ allprojects {
     }
 }
 
-// Custom buildDir configuration removed to fix Flutter APK detection
-// rootProject.buildDir = 'C:/temp/gradle-build'
-// subprojects {
-//     project.buildDir = "${rootProject.buildDir}/${project.name}"
-// }
-
+// Keep Java and Kotlin JVM targets aligned (17) in every module, including
+// plugin subprojects such as tflite_flutter whose defaults mismatch under
+// Kotlin 2.2.
 subprojects {
     afterEvaluate {
         if (project.hasProperty('android')) {
             android {
                 compileSdkVersion 35
+                compileOptions {
+                    sourceCompatibility JavaVersion.VERSION_17
+                    targetCompatibility JavaVersion.VERSION_17
+                }
+            }
+        }
+        tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+            kotlinOptions {
+                jvmTarget = "17"
             }
         }
     }

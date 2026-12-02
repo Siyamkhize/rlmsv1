@@ -69,7 +69,7 @@ android {
                 applicationId = "com.example.rlmss"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdkVersion = 23  // Required by flutter_doc_scanner (play-services-mlkit-document-scanner)
+        minSdkVersion = 24  // geolocator_android 4.6.2 requires 24
         targetSdk = 35
         versionCode = 8
         versionName = "1.0.6+8"
@@ -87,6 +87,27 @@ android {
         
         // Disable vector drawable support to save memory
         vectorDrawables.useSupportLibrary = false
+    }
+
+    flavorDimensions "environment"
+    
+    productFlavors {
+        local {
+            dimension "environment"
+            applicationIdSuffix ".local"
+            versionNameSuffix "-local"
+        }
+        
+        staging {
+            dimension "environment"
+            applicationIdSuffix ".staging"
+            versionNameSuffix "-staging"
+        }
+        
+        production {
+            dimension "environment"
+            // No suffix for production - uses base applicationId
+        }
     }
 
     signingConfigs {
@@ -175,6 +196,7 @@ repositories {
 }
 
 dependencies {
+    // AGP 8.3.0 uses newer desugared library version
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
     implementation 'androidx.multidex:multidex:2.0.1'
     implementation files('libs/zkandroidcore.jar')
