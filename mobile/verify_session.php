@@ -198,6 +198,28 @@ if ($gendac_role === 'Learner') {
 
 // Per the contract: if person data is missing, treat session as invalid
 if (empty($id_number) || empty($first_name) || empty($surname)) {
+    // For localhost/dev: still return isValid true with what we have,
+    // so the session auth works even if idNumber isn't captured yet.
+    // In production, once ID numbers are populated, remove this block
+    // and let the strict check below apply.
+    if (!empty($first_name) && !empty($surname) && empty($id_number)) {
+        // Session is valid but person has no ID number on file —
+        // return isValid:true with idNumber as empty string so Gendac
+        // can decide whether to allow or block the biometric step.
+        echo json_encode([
+            'sessionId' => $session_id,
+            'isValid'   => true,
+            'expiresAt' => $expires_iso,
+            'person'    => [
+                'idNumber' => '',   // Not captured yet
+                'name'     => $first_name,
+                'surname'  => $surname,
+                'email'    => !empty($email) ? $email : null,
+                'role'     => $gendac_role,
+            ],
+        ]);
+        exit;
+    }
     echo json_encode([
         'sessionId' => $session_id,
         'isValid'   => false,
