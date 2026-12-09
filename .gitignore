@@ -63,6 +63,8 @@ build/
 
 # Agent-generated markdown reports at root
 # (keep docs/ and proper README files)
+!docs/*.md
+!docs/**/*.md
 [A-Z]*_*.md
 [A-Z]*.md
 
