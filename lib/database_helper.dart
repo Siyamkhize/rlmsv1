@@ -1,11 +1,15 @@
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
+
 import 'config.dart';
+
 import 'package:crypto/crypto.dart';
+
 import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
@@ -16,6 +20,7 @@ import 'package:image/image.dart' as img;
 import 'package:flutter/foundation.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'utils/connectivity_utils.dart';
 import 'services/http_client_service.dart';
 import 'config/network_config.dart';
@@ -218,8 +223,8 @@ class DatabaseHelper {
             'user_latitude': attendance['user_latitude'].toString(),
             'user_longitude': attendance['user_longitude'].toString(),
             'user_accuracy': attendance['user_accuracy'].toString(),
-            'device_epoch':
-                (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString(),
+            'device_epoch': (DateTime.now().millisecondsSinceEpoch ~/ 1000)
+                .toString(),
             'is_offline_sync': 'true', // Syncing offline record to server
           },
         ),
@@ -257,8 +262,8 @@ class DatabaseHelper {
             'user_latitude': attendance['user_latitude'].toString(),
             'user_longitude': attendance['user_longitude'].toString(),
             'user_accuracy': attendance['user_accuracy'].toString(),
-            'device_epoch':
-                (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString(),
+            'device_epoch': (DateTime.now().millisecondsSinceEpoch ~/ 1000)
+                .toString(),
             'is_offline_sync': 'true', // Syncing offline record to server
           },
         ),
@@ -413,7 +418,9 @@ class DatabaseHelper {
       'Name': _sanitizeRequiredString(rawData['Name'], 'Unknown'),
       'Surname': _sanitizeRequiredString(rawData['Surname'], 'Unknown'),
       'idNumber': _sanitizeRequiredString(
-          rawData['idNumber'] ?? rawData['IDNumber'], 'Unknown'),
+        rawData['idNumber'] ?? rawData['IDNumber'],
+        'Unknown',
+      ),
       'DateOfBirth': _sanitizeDate(rawData['DateOfBirth']),
       'PhoneNumber': _sanitizeString(rawData['PhoneNumber']),
       'Email': _sanitizeString(rawData['Email']),
@@ -735,7 +742,7 @@ class DatabaseHelper {
     final path = await getDatabasesPath();
     return openDatabase(
       join(path, _dbName),
-      version: 20, // ⬆️ BUMP for manual_clocking_evidence table migration
+      version: 21, // ⬆️ v21: Add ClassID/latitude/longitude/gps_accuracy/clocking_type to learner_clocking
       onUpgrade: (db, oldVersion, newVersion) async {
         debugPrint(
           '[DB] Upgrading database from version $oldVersion to $newVersion',
@@ -988,8 +995,9 @@ class DatabaseHelper {
             final columns = await db.rawQuery(
               "PRAGMA table_info('material_receipt_form')",
             );
-            final existingColumns =
-                columns.map((c) => c['name']?.toString().toLowerCase()).toSet();
+            final existingColumns = columns
+                .map((c) => c['name']?.toString().toLowerCase())
+                .toSet();
 
             if (!existingColumns.contains('sub_description')) {
               await db.execute(
@@ -1040,8 +1048,9 @@ class DatabaseHelper {
             final columns = await db.rawQuery(
               "PRAGMA table_info('learnerdetails')",
             );
-            final existingColumns =
-                columns.map((c) => c['name']?.toString().toLowerCase()).toSet();
+            final existingColumns = columns
+                .map((c) => c['name']?.toString().toLowerCase())
+                .toSet();
 
             if (!existingColumns.contains('province')) {
               await db.execute(
@@ -1419,8 +1428,9 @@ class DatabaseHelper {
             final columns = await db.rawQuery(
               "PRAGMA table_info('learnerdetails')",
             );
-            final existingColumns =
-                columns.map((c) => c['name']?.toString().toLowerCase()).toSet();
+            final existingColumns = columns
+                .map((c) => c['name']?.toString().toLowerCase())
+                .toSet();
 
             if (!existingColumns.contains('province')) {
               await db.execute(
@@ -1488,6 +1498,40 @@ class DatabaseHelper {
             debugPrint(
               '[DB] ❌ Error creating manual_clocking_evidence table: $e',
             );
+          }
+        }
+
+        if (oldVersion < 21) {
+          // v21: Add missing columns to learner_clocking needed by Gendac biometric clock-in
+          debugPrint(
+            '[DB] ✅ v21 migration: Adding ClassID, latitude, longitude, gps_accuracy, clocking_type to learner_clocking',
+          );
+          final cols = await db.rawQuery(
+            "PRAGMA table_info('learner_clocking')",
+          );
+          final existing = cols
+              .map((c) => c['name']?.toString().toLowerCase())
+              .toSet();
+
+          final toAdd = <String, String>{
+            'ClassID': 'INTEGER',
+            'latitude': 'REAL DEFAULT 0',
+            'longitude': 'REAL DEFAULT 0',
+            'gps_accuracy': 'REAL DEFAULT 0',
+            'clocking_type': "TEXT DEFAULT 'standard'",
+          };
+
+          for (final entry in toAdd.entries) {
+            if (!existing.contains(entry.key.toLowerCase())) {
+              try {
+                await db.execute(
+                  'ALTER TABLE learner_clocking ADD COLUMN ${entry.key} ${entry.value}',
+                );
+                debugPrint('[DB] ✅ Added ${entry.key} to learner_clocking');
+              } catch (e) {
+                debugPrint('[DB] ❌ Error adding ${entry.key}: $e');
+              }
+            }
           }
         }
       },
@@ -1603,6 +1647,7 @@ class DatabaseHelper {
          CREATE TABLE learner_clocking (
     clocking_id INTEGER PRIMARY KEY AUTOINCREMENT,
     LearnerID INTEGER NOT NULL,
+    ClassID INTEGER,
     clock_date DATE NOT NULL,
     clock_in_time TIME NOT NULL,
     clock_out_time TIME,
@@ -1611,7 +1656,11 @@ class DatabaseHelper {
     synced INTEGER NOT NULL DEFAULT 0,
     user_latitude DECIMAL(10,6),
     user_longitude DECIMAL(10,6),
-    user_accuracy DECIMAL(10,6)
+    user_accuracy DECIMAL(10,6),
+    latitude REAL DEFAULT 0,
+    longitude REAL DEFAULT 0,
+    gps_accuracy REAL DEFAULT 0,
+    clocking_type TEXT DEFAULT 'standard'
  ); 
           ''');
 
@@ -2123,24 +2172,21 @@ updated_at TIMESTAMP
       }
 
       // Create default offline facilitator
-      await db.insert(
-          'facilitator',
-          {
-            'facilitator_id': 999999,
-            'firstName': 'Offline',
-            'lastName': 'Facilitator',
-            'role': 'facilitator',
-            'email': 'offline@rlmss.local',
-            'classID': 999,
-            'password': '\$2y\$10\$dummyhashforofflineaccess', // Dummy hash
-            'assessorNo': 'OFFLINE001',
-            'assessorExpiryDate': '2030-12-31',
-            'phoneNumber': '000-000-0000',
-            'workNumber': '000-000-0000',
-            'f_IDNumber': '0000000000000',
-            'serial_number': 'OFFLINE_DEVICE_001',
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.insert('facilitator', {
+        'facilitator_id': 999999,
+        'firstName': 'Offline',
+        'lastName': 'Facilitator',
+        'role': 'facilitator',
+        'email': 'offline@rlmss.local',
+        'classID': 999,
+        'password': '\$2y\$10\$dummyhashforofflineaccess', // Dummy hash
+        'assessorNo': 'OFFLINE001',
+        'assessorExpiryDate': '2030-12-31',
+        'phoneNumber': '000-000-0000',
+        'workNumber': '000-000-0000',
+        'f_IDNumber': '0000000000000',
+        'serial_number': 'OFFLINE_DEVICE_001',
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
       debugPrint('[DB_SEED] ✅ Default facilitator seeded');
     } catch (e) {
@@ -2158,14 +2204,11 @@ updated_at TIMESTAMP
       }
 
       // Create default offline class
-      await db.insert(
-          'class',
-          {
-            'classID': 999,
-            'className': 'Offline Training Class',
-            'siteID': 999,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.insert('class', {
+        'classID': 999,
+        'className': 'Offline Training Class',
+        'siteID': 999,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
       debugPrint('[DB_SEED] ✅ Default class seeded');
     } catch (e) {
@@ -2183,23 +2226,20 @@ updated_at TIMESTAMP
       }
 
       // Create default offline site
-      await db.insert(
-          'sites',
-          {
-            'siteID': 999,
-            'siteName': 'Offline Training Site',
-            'siteAddress': 'Offline Location',
-            'latitude': -26.2041, // Default to Johannesburg
-            'longitude': 28.0473,
-            'radius': 100.0,
-            'province': 'Offline',
-            'district': 'Offline',
-            'municipality': 'Offline',
-            'contact_person': 'System Administrator',
-            'cell_phone': '000-000-0000',
-            'email': 'offline@rlmss.local',
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.insert('sites', {
+        'siteID': 999,
+        'siteName': 'Offline Training Site',
+        'siteAddress': 'Offline Location',
+        'latitude': -26.2041, // Default to Johannesburg
+        'longitude': 28.0473,
+        'radius': 100.0,
+        'province': 'Offline',
+        'district': 'Offline',
+        'municipality': 'Offline',
+        'contact_person': 'System Administrator',
+        'cell_phone': '000-000-0000',
+        'email': 'offline@rlmss.local',
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
       debugPrint('[DB_SEED] ✅ Default site seeded');
     } catch (e) {
@@ -2217,21 +2257,18 @@ updated_at TIMESTAMP
       }
 
       // Create default offline SDP
-      await db.insert(
-          'sdp',
-          {
-            'sdp_id': 999,
-            'sdp_name': 'Offline Skills Development Provider',
-            'accreditation_status': 'Accredited',
-            'contact_person': 'System Administrator',
-            'contact_email': 'offline@rlmss.local',
-            'contact_phone': '000-000-0000',
-            'address': 'Offline Location',
-            'province': 'Gauteng',
-            'district': 'Johannesburg',
-            'municipality': 'Johannesburg Metro',
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.insert('sdp', {
+        'sdp_id': 999,
+        'sdp_name': 'Offline Skills Development Provider',
+        'accreditation_status': 'Accredited',
+        'contact_person': 'System Administrator',
+        'contact_email': 'offline@rlmss.local',
+        'contact_phone': '000-000-0000',
+        'address': 'Offline Location',
+        'province': 'Gauteng',
+        'district': 'Johannesburg',
+        'municipality': 'Johannesburg Metro',
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
       debugPrint('[DB_SEED] ✅ Default SDP seeded');
     } catch (e) {
@@ -2249,30 +2286,27 @@ updated_at TIMESTAMP
       }
 
       // Create default offline project
-      await db.insert(
-          'project',
-          {
-            'project_id': 999,
-            'sdp_name': 'Offline Skills Development Provider',
-            'project_pathway': 'General Skills Development',
-            'qualification': 'Multi-Trade Skills Programme',
-            'qualification_id': 999,
-            'project_startdate': '2024-01-01',
-            'project_enddate': '2030-12-31',
-            'project_duration': '365',
-            'project_learners': '50',
-            'accreditation_status': 'Accredited',
-            'seta': 'CETA',
-            'contact_person': 'System Administrator',
-            'contact_email': 'offline@rlmss.local',
-            'contact_phone': '000-000-0000',
-            'address': 'Offline Location',
-            'province': 'Gauteng',
-            'district': 'Johannesburg',
-            'municipality': 'Johannesburg Metro',
-            'synced': 1,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.insert('project', {
+        'project_id': 999,
+        'sdp_name': 'Offline Skills Development Provider',
+        'project_pathway': 'General Skills Development',
+        'qualification': 'Multi-Trade Skills Programme',
+        'qualification_id': 999,
+        'project_startdate': '2024-01-01',
+        'project_enddate': '2030-12-31',
+        'project_duration': '365',
+        'project_learners': '50',
+        'accreditation_status': 'Accredited',
+        'seta': 'CETA',
+        'contact_person': 'System Administrator',
+        'contact_email': 'offline@rlmss.local',
+        'contact_phone': '000-000-0000',
+        'address': 'Offline Location',
+        'province': 'Gauteng',
+        'district': 'Johannesburg',
+        'municipality': 'Johannesburg Metro',
+        'synced': 1,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
       debugPrint('[DB_SEED] ✅ Default project seeded');
     } catch (e) {
@@ -2317,12 +2351,9 @@ updated_at TIMESTAMP
       ];
 
       for (String province in provinces) {
-        await db.insert(
-            'province',
-            {
-              'name': province,
-            },
-            conflictAlgorithm: ConflictAlgorithm.ignore);
+        await db.insert('province', {
+          'name': province,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
 
       // Seed major districts for key provinces (limited set for offline functionality)
@@ -2354,13 +2385,10 @@ updated_at TIMESTAMP
 
       for (String province in districts.keys) {
         for (String district in districts[province]!) {
-          await db.insert(
-              'district',
-              {
-                'name': district,
-                'province': province,
-              },
-              conflictAlgorithm: ConflictAlgorithm.ignore);
+          await db.insert('district', {
+            'name': district,
+            'province': province,
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
         }
       }
 
@@ -2391,13 +2419,10 @@ updated_at TIMESTAMP
 
       for (String district in municipalities.keys) {
         for (String municipality in municipalities[district]!) {
-          await db.insert(
-              'local_municipality',
-              {
-                'name': municipality,
-                'district': district,
-              },
-              conflictAlgorithm: ConflictAlgorithm.ignore);
+          await db.insert('local_municipality', {
+            'name': municipality,
+            'district': district,
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
         }
       }
 
@@ -2473,10 +2498,12 @@ updated_at TIMESTAMP
     try {
       debugPrint('[LOCATION_SYNC] Syncing provinces from server...');
 
-      final response = await http.get(
-        Uri.parse(AppConfig.buildUrl('sync_provinces.php')),
-        headers: {'Content-Type': 'application/json'},
-      ).timeout(const Duration(seconds: 30));
+      final response = await http
+          .get(
+            Uri.parse(AppConfig.buildUrl('sync_provinces.php')),
+            headers: {'Content-Type': 'application/json'},
+          )
+          .timeout(const Duration(seconds: 30));
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -2489,12 +2516,9 @@ updated_at TIMESTAMP
           // Insert new provinces
           int insertedCount = 0;
           for (var province in data['provinces']) {
-            await db.insert(
-                'province',
-                {
-                  'name': province['name']?.toString() ?? '',
-                },
-                conflictAlgorithm: ConflictAlgorithm.replace);
+            await db.insert('province', {
+              'name': province['name']?.toString() ?? '',
+            }, conflictAlgorithm: ConflictAlgorithm.replace);
             insertedCount++;
           }
 
@@ -2518,10 +2542,12 @@ updated_at TIMESTAMP
     try {
       debugPrint('[LOCATION_SYNC] Syncing districts from server...');
 
-      final response = await http.get(
-        Uri.parse(AppConfig.buildUrl('sync_districts.php')),
-        headers: {'Content-Type': 'application/json'},
-      ).timeout(const Duration(seconds: 30));
+      final response = await http
+          .get(
+            Uri.parse(AppConfig.buildUrl('sync_districts.php')),
+            headers: {'Content-Type': 'application/json'},
+          )
+          .timeout(const Duration(seconds: 30));
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -2534,13 +2560,10 @@ updated_at TIMESTAMP
           // Insert new districts
           int insertedCount = 0;
           for (var district in data['districts']) {
-            await db.insert(
-                'district',
-                {
-                  'name': district['name']?.toString() ?? '',
-                  'province': district['province']?.toString() ?? '',
-                },
-                conflictAlgorithm: ConflictAlgorithm.replace);
+            await db.insert('district', {
+              'name': district['name']?.toString() ?? '',
+              'province': district['province']?.toString() ?? '',
+            }, conflictAlgorithm: ConflictAlgorithm.replace);
             insertedCount++;
           }
 
@@ -2564,10 +2587,12 @@ updated_at TIMESTAMP
     try {
       debugPrint('[LOCATION_SYNC] Syncing municipalities from server...');
 
-      final response = await http.get(
-        Uri.parse(AppConfig.buildUrl('sync_municipalities.php')),
-        headers: {'Content-Type': 'application/json'},
-      ).timeout(const Duration(seconds: 30));
+      final response = await http
+          .get(
+            Uri.parse(AppConfig.buildUrl('sync_municipalities.php')),
+            headers: {'Content-Type': 'application/json'},
+          )
+          .timeout(const Duration(seconds: 30));
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -2580,13 +2605,10 @@ updated_at TIMESTAMP
           // Insert new municipalities
           int insertedCount = 0;
           for (var municipality in data['municipalities']) {
-            await db.insert(
-                'local_municipality',
-                {
-                  'name': municipality['name']?.toString() ?? '',
-                  'district': municipality['district']?.toString() ?? '',
-                },
-                conflictAlgorithm: ConflictAlgorithm.replace);
+            await db.insert('local_municipality', {
+              'name': municipality['name']?.toString() ?? '',
+              'district': municipality['district']?.toString() ?? '',
+            }, conflictAlgorithm: ConflictAlgorithm.replace);
             insertedCount++;
           }
 
@@ -2639,15 +2661,12 @@ updated_at TIMESTAMP
         );
 
         // Create placeholder class
-        await db.insert(
-            'class',
-            {
-              'classID': int.tryParse(classID) ?? classID,
-              'className': className ?? 'Class $classID',
-              'siteID': 999, // Link to default site
-              'project_id': 999, // Link to default project
-            },
-            conflictAlgorithm: ConflictAlgorithm.ignore);
+        await db.insert('class', {
+          'classID': int.tryParse(classID) ?? classID,
+          'className': className ?? 'Class $classID',
+          'siteID': 999, // Link to default site
+          'project_id': 999, // Link to default project
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
         debugPrint('[DB_ENSURE] ✅ Created placeholder class $classID');
       }
@@ -2666,43 +2685,40 @@ updated_at TIMESTAMP
         );
 
         // Create test learner for offline functionality
-        await db.insert(
-            'learnerdetails',
-            {
-              'LearnerID': 999999,
-              'Title': 'Mr',
-              'Name': 'Test',
-              'Surname': 'Learner',
-              'idNumber': '0000000000000',
-              'DateOfBirth': '1990-01-01',
-              'PhoneNumber': '000-000-0000',
-              'Email': 'test.learner@offline.local',
-              'Age': 34,
-              'Gender': 'Male',
-              'classID': int.tryParse(classID) ?? classID,
-              'Race': 'African',
-              'Language': 'English',
-              'Disability': 'None',
-              'CellphoneNumber': '000-000-0000',
-              'AddressLine1': 'Offline Address',
-              'AddressLine2': '',
-              'AddressLine3': '',
-              'PostalCode': '0000',
-              'KinName': 'Test Guardian',
-              'KinRelation': 'Parent',
-              'KinContact': '000-000-0000',
-              'SchoolName': 'Offline School',
-              'SchoolCompletion': 'Grade 12',
-              'SchoolLocation': 'Offline',
-              'SchoolGrade': '12',
-              'profile_image': '',
-              'signature': '',
-              'synced': 0,
-              'Province': 'Gauteng',
-              'District': 'Johannesburg',
-              'Municipality': 'Johannesburg Metro',
-            },
-            conflictAlgorithm: ConflictAlgorithm.ignore);
+        await db.insert('learnerdetails', {
+          'LearnerID': 999999,
+          'Title': 'Mr',
+          'Name': 'Test',
+          'Surname': 'Learner',
+          'idNumber': '0000000000000',
+          'DateOfBirth': '1990-01-01',
+          'PhoneNumber': '000-000-0000',
+          'Email': 'test.learner@offline.local',
+          'Age': 34,
+          'Gender': 'Male',
+          'classID': int.tryParse(classID) ?? classID,
+          'Race': 'African',
+          'Language': 'English',
+          'Disability': 'None',
+          'CellphoneNumber': '000-000-0000',
+          'AddressLine1': 'Offline Address',
+          'AddressLine2': '',
+          'AddressLine3': '',
+          'PostalCode': '0000',
+          'KinName': 'Test Guardian',
+          'KinRelation': 'Parent',
+          'KinContact': '000-000-0000',
+          'SchoolName': 'Offline School',
+          'SchoolCompletion': 'Grade 12',
+          'SchoolLocation': 'Offline',
+          'SchoolGrade': '12',
+          'profile_image': '',
+          'signature': '',
+          'synced': 0,
+          'Province': 'Gauteng',
+          'District': 'Johannesburg',
+          'Municipality': 'Johannesburg Metro',
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
 
         debugPrint('[DB_ENSURE] ✅ Created test learner for class $classID');
       }
@@ -2746,55 +2762,51 @@ updated_at TIMESTAMP
         final learnerId = startingId + i;
         final learnerNum = i + 1;
 
-        await db.insert(
-            'learnerdetails',
-            {
-              'LearnerID': learnerId,
-              'Title': i % 2 == 0 ? 'Mr' : 'Ms',
-              'Name': 'TestLearner$learnerNum',
-              'Surname': 'Class$classID',
-              'idNumber':
-                  (1990000000000 + learnerId).toString().padLeft(13, '0'),
-              'DateOfBirth':
-                  '199${(i % 10).toString()}-${((i % 12) + 1).toString().padLeft(2, '0')}-15',
-              'PhoneNumber':
-                  '011-${(2000000 + learnerId).toString().substring(0, 7)}',
-              'Email': 'testlearner$learnerNum.class$classID@offline.local',
-              'Age': 25 + (i % 15),
-              'Gender': i % 2 == 0 ? 'Male' : 'Female',
-              'classID': int.tryParse(classID) ?? classID,
-              'Race': ['African', 'Coloured', 'Indian', 'White'][i % 4],
-              'Language': ['English', 'Afrikaans', 'Zulu', 'Xhosa'][i % 4],
-              'Disability': 'None',
-              'CellphoneNumber':
-                  '072-${(1000000 + learnerId).toString().substring(0, 7)}',
-              'AddressLine1': '$learnerNum Test Street',
-              'AddressLine2': 'Test Suburb',
-              'AddressLine3': 'Test City',
-              'PostalCode': (1000 + (i * 10)).toString(),
-              'KinName': 'Guardian$learnerNum LastName',
-              'KinRelation': ['Parent', 'Guardian', 'Sibling', 'Spouse'][i % 4],
-              'KinContact':
-                  '011-${(3000000 + learnerId).toString().substring(0, 7)}',
-              'SchoolName': 'Test High School $learnerNum',
-              'SchoolCompletion': [
-                'Grade 10',
-                'Grade 11',
-                'Grade 12',
-                'Matric',
-              ][i % 4],
-              'SchoolLocation': 'Test Town',
-              'SchoolGrade': ['10', '11', '12', '12'][i % 4],
-              'profile_image': '',
-              'signature': '',
-              'synced': 0,
-              'Province': 'Gauteng',
-              'District': 'Johannesburg',
-              'Municipality': 'Johannesburg Metro',
-              'created_at': DateTime.now().toIso8601String(),
-              'updated_at': DateTime.now().toIso8601String(),
-            },
-            conflictAlgorithm: ConflictAlgorithm.ignore);
+        await db.insert('learnerdetails', {
+          'LearnerID': learnerId,
+          'Title': i % 2 == 0 ? 'Mr' : 'Ms',
+          'Name': 'TestLearner$learnerNum',
+          'Surname': 'Class$classID',
+          'idNumber': (1990000000000 + learnerId).toString().padLeft(13, '0'),
+          'DateOfBirth':
+              '199${(i % 10).toString()}-${((i % 12) + 1).toString().padLeft(2, '0')}-15',
+          'PhoneNumber':
+              '011-${(2000000 + learnerId).toString().substring(0, 7)}',
+          'Email': 'testlearner$learnerNum.class$classID@offline.local',
+          'Age': 25 + (i % 15),
+          'Gender': i % 2 == 0 ? 'Male' : 'Female',
+          'classID': int.tryParse(classID) ?? classID,
+          'Race': ['African', 'Coloured', 'Indian', 'White'][i % 4],
+          'Language': ['English', 'Afrikaans', 'Zulu', 'Xhosa'][i % 4],
+          'Disability': 'None',
+          'CellphoneNumber':
+              '072-${(1000000 + learnerId).toString().substring(0, 7)}',
+          'AddressLine1': '$learnerNum Test Street',
+          'AddressLine2': 'Test Suburb',
+          'AddressLine3': 'Test City',
+          'PostalCode': (1000 + (i * 10)).toString(),
+          'KinName': 'Guardian$learnerNum LastName',
+          'KinRelation': ['Parent', 'Guardian', 'Sibling', 'Spouse'][i % 4],
+          'KinContact':
+              '011-${(3000000 + learnerId).toString().substring(0, 7)}',
+          'SchoolName': 'Test High School $learnerNum',
+          'SchoolCompletion': [
+            'Grade 10',
+            'Grade 11',
+            'Grade 12',
+            'Matric',
+          ][i % 4],
+          'SchoolLocation': 'Test Town',
+          'SchoolGrade': ['10', '11', '12', '12'][i % 4],
+          'profile_image': '',
+          'signature': '',
+          'synced': 0,
+          'Province': 'Gauteng',
+          'District': 'Johannesburg',
+          'Municipality': 'Johannesburg Metro',
+          'created_at': DateTime.now().toIso8601String(),
+          'updated_at': DateTime.now().toIso8601String(),
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
 
       debugPrint(
@@ -2932,14 +2944,11 @@ updated_at TIMESTAMP
     Map<String, dynamic> data,
   ) async {
     final db = await database;
-    await db.insert(
-        _unsyncedTable,
-        {
-          'table_name': tableName,
-          'data': json.encode(data),
-          'synced': 0,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert(_unsyncedTable, {
+      'table_name': tableName,
+      'data': json.encode(data),
+      'synced': 0,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   // Connectivity Listener
@@ -3139,29 +3148,26 @@ updated_at TIMESTAMP
         mappedData['LearnerID'] = mappedData['LearnerID'] ?? 0;
         mappedData['Title'] =
             (mappedData['Title']?.toString().trim().isNotEmpty ?? false)
-                ? mappedData['Title']
-                : 'N/A';
+            ? mappedData['Title']
+            : 'N/A';
         mappedData['Name'] =
             (mappedData['Name']?.toString().trim().isNotEmpty ?? false)
-                ? mappedData['Name']
-                : 'N/A';
+            ? mappedData['Name']
+            : 'N/A';
         mappedData['Surname'] =
             (mappedData['Surname']?.toString().trim().isNotEmpty ?? false)
-                ? mappedData['Surname']
-                : 'N/A';
-        mappedData['idNumber'] = (mappedData['idNumber']
-                    ?.toString()
-                    .trim()
-                    .isNotEmpty ??
-                false)
+            ? mappedData['Surname']
+            : 'N/A';
+        mappedData['idNumber'] =
+            (mappedData['idNumber']?.toString().trim().isNotEmpty ?? false)
             ? mappedData['idNumber']
             : (mappedData['IDNumber']?.toString().trim().isNotEmpty ?? false)
-                ? mappedData['IDNumber']
-                : 'UNKNOWN';
+            ? mappedData['IDNumber']
+            : 'UNKNOWN';
         mappedData['DateOfBirth'] =
             (mappedData['DateOfBirth']?.toString().trim().isNotEmpty ?? false)
-                ? mappedData['DateOfBirth']
-                : '1900-01-01';
+            ? mappedData['DateOfBirth']
+            : '1900-01-01';
       }
 
       // Insert data as-is (with mappings only for learnerdetails)
@@ -3612,8 +3618,7 @@ updated_at TIMESTAMP
       final keepId = result.first['clocking_id'] as int;
       final deleted = await db.delete(
         'learner_clocking',
-        where:
-            'LearnerID = ? AND clock_date = ? AND clock_out_time IS NULL AND clocking_id != ?',
+        where: 'LearnerID = ? AND clock_date = ? AND clock_out_time IS NULL AND clocking_id != ?',
         whereArgs: [learnerID, clockDate, keepId],
       );
       debugPrint(
@@ -3628,9 +3633,8 @@ updated_at TIMESTAMP
   // Method to get all clocking data for today
   Future<List<Map<String, dynamic>>> getClockingDataForToday() async {
     final db = await database;
-    final today = DateFormat(
-      'yyyy-MM-dd',
-    ).format(DateTime.now()); // Format today's date
+    final today = DateFormat('yyyy-MM-dd')
+        .format(DateTime.now()); // Format today's date
 
     // Query to fetch data where the clock_date matches today's date
     return await db.query(
@@ -4151,17 +4155,14 @@ updated_at TIMESTAMP
       );
 
       // Insert or replace the session
-      await db.insert(
-          'offline_sessions',
-          {
-            'user_email': email,
-            'token_hash': tokenHash,
-            'device_id': deviceId,
-            'created_at': now.toIso8601String(),
-            'expires_at': expiresAt.toIso8601String(),
-            'last_activity_at': now.toIso8601String(),
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace);
+      await db.insert('offline_sessions', {
+        'user_email': email,
+        'token_hash': tokenHash,
+        'device_id': deviceId,
+        'created_at': now.toIso8601String(),
+        'expires_at': expiresAt.toIso8601String(),
+        'last_activity_at': now.toIso8601String(),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
 
       debugPrint(
         '[OFFLINE_TOKEN_SECURITY] Token created for $email on device $deviceId, expires ${expiresAt.toIso8601String()}',
@@ -4549,18 +4550,15 @@ updated_at TIMESTAMP
     final db = await database;
 
     for (var item in classData) {
-      await db.insert(
-          'classData',
-          {
-            'siteID': item['siteID'], // Insert siteID
-            'classID': item['classID'],
-            'className': item['className'],
-            'learnerCount': item['learnerCount'],
-            'learnersClockedIn': item['learnersClockedIn'],
-            'learnersClockedOut': item['learnersClockedOut'],
-            'learnersAbsent': item['learnersAbsent'],
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace);
+      await db.insert('classData', {
+        'siteID': item['siteID'], // Insert siteID
+        'classID': item['classID'],
+        'className': item['className'],
+        'learnerCount': item['learnerCount'],
+        'learnersClockedIn': item['learnersClockedIn'],
+        'learnersClockedOut': item['learnersClockedOut'],
+        'learnersAbsent': item['learnersAbsent'],
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
     }
   }
 
@@ -4583,8 +4581,7 @@ updated_at TIMESTAMP
   // Retrieve all sites data
   // Method to get sites where sdp_id exists (is not null)
   Future<List<Map<String, dynamic>>> getSites() async {
-    final db =
-        await database; // Assuming database is a reference to your SQLite database
+    final db = await database; // Assuming database is a reference to your SQLite database
     return await db.query(
       'sites',
       where: 'sdp_id IS NOT NULL', // Filter sites where sdp_id is not null
@@ -4734,17 +4731,14 @@ updated_at TIMESTAMP
   ) async {
     try {
       final db = await database;
-      await db.insert(
-          'learner_document',
-          {
-            'learner_id': learnerID,
-            'documentName': documentName,
-            'learner_document': documentPath,
-            'status': status,
-            'upload_date': uploadDate,
-            'synced': 0,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace);
+      await db.insert('learner_document', {
+        'learner_id': learnerID,
+        'documentName': documentName,
+        'learner_document': documentPath,
+        'status': status,
+        'upload_date': uploadDate,
+        'synced': 0,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
       debugPrint('Document saved to database: $documentName');
     } catch (e) {
       debugPrint('Error saving document to database: $e');
@@ -4813,8 +4807,7 @@ updated_at TIMESTAMP
       final classInfo = classData.first;
       final className =
           classInfo['className']; // Assuming the column is named 'className'
-      final classMax = classInfo[
-          'numberOfLearners']; // Assuming the column is named 'numberOfLearners'
+      final classMax = classInfo['numberOfLearners']; // Assuming the column is named 'numberOfLearners'
       final siteID =
           classInfo['siteID']; // Assuming the column is named 'siteID'
 
@@ -5348,8 +5341,7 @@ updated_at TIMESTAMP
           {
             'filePath': filePath,
             'submitted_at': DateTime.now().toIso8601String(),
-            'synced':
-                0, // Set to 0 for manual entries so they can be updated later by a scan
+            'synced': 0, // Set to 0 for manual entries so they can be updated later by a scan
           },
           where: 'learnerID = ? AND type = ? AND exercise = ?',
           whereArgs: [learnerID.toString(), type, uniqueExercise],
@@ -5365,8 +5357,7 @@ updated_at TIMESTAMP
           'exercise': uniqueExercise,
           'filePath': filePath,
           'submitted_at': DateTime.now().toIso8601String(),
-          'synced':
-              0, // Set to 0 for manual entries so they can be updated later by a scan
+          'synced': 0, // Set to 0 for manual entries so they can be updated later by a scan
         });
         debugPrint(
           "Manual POE entry inserted: learnerID=$learnerID, type=$type, exercise=$uniqueExercise, filePath=$filePath",
@@ -5452,9 +5443,8 @@ updated_at TIMESTAMP
                         qualification['unitstandards'][unitStandardName];
 
                     // Extract unit standard ID from name
-                    final unitIdMatch = RegExp(
-                      r'^(\d{4,10})',
-                    ).firstMatch(unitStandardName);
+                    final unitIdMatch = RegExp(r'^(\d{4,10})')
+                        .firstMatch(unitStandardName);
                     final unitId = unitIdMatch?.group(1) ?? '';
 
                     // Add formative questions
@@ -5526,12 +5516,9 @@ updated_at TIMESTAMP
       '14555': '14555 - Conduct a bituminous seal operation',
       '13958': '13958 - Maintain and repair bituminous road surfaces',
       '261661': '261661 - Develop construction work plans',
-      '261664':
-          '261664 - Erect, use and dismantle access equipment for construction work',
-      '259604':
-          '259604 - Verify compliance to safety, health and environmental requirements in the workplace',
-      '14672':
-          '14672 - Describe the composition, roleplayers and the role of the construction industry in the South African economy',
+      '261664': '261664 - Erect, use and dismantle access equipment for construction work',
+      '259604': '259604 - Verify compliance to safety, health and environmental requirements in the workplace',
+      '14672': '14672 - Describe the composition, roleplayers and the role of the construction industry in the South African economy',
     };
 
     if (unitStandardNames.containsKey(unitId)) {
@@ -5633,16 +5620,18 @@ updated_at TIMESTAMP
 
       // Use existing poe.php endpoint to get POE data with document paths
       final url = Uri.parse(AppConfig.poeUrl);
-      final response = await http.post(
-        url,
-        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-        body: {'learnerID': learnerID.toString()},
-      ).timeout(
-        const Duration(seconds: 10),
-        onTimeout: () {
-          throw Exception('Server request timed out');
-        },
-      );
+      final response = await http
+          .post(
+            url,
+            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: {'learnerID': learnerID.toString()},
+          )
+          .timeout(
+            const Duration(seconds: 10),
+            onTimeout: () {
+              throw Exception('Server request timed out');
+            },
+          );
 
       debugPrint(
         'Server POE request for document path: learnerID=$learnerID, type=$type, unitStandard=$unitStandard, statusCode=${response.statusCode}',
@@ -5749,17 +5738,14 @@ updated_at TIMESTAMP
           whereArgs: [learnerID, type, exercise],
         );
       } else {
-        await db.insert(
-            'poe',
-            {
-              'learnerID': learnerID,
-              'type': type,
-              'exercise': exercise,
-              'logbook_text': logbookText,
-              'submitted_at': DateTime.now().toIso8601String(),
-              'synced': 0,
-            },
-            conflictAlgorithm: ConflictAlgorithm.replace);
+        await db.insert('poe', {
+          'learnerID': learnerID,
+          'type': type,
+          'exercise': exercise,
+          'logbook_text': logbookText,
+          'submitted_at': DateTime.now().toIso8601String(),
+          'synced': 0,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
       debugPrint(
         "LogBook text saved: learnerID=$learnerID, type=$type, exercise=$exercise, logbook_text=$logbookText",
@@ -5829,14 +5815,11 @@ updated_at TIMESTAMP
       final db = await database;
       final pathwaysJson = jsonEncode(pathways);
 
-      await db.insert(
-          'learner_pathways_cache',
-          {
-            'learnerID': learnerID,
-            'pathways_json': pathwaysJson,
-            'updated_at': DateTime.now().toIso8601String(),
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace);
+      await db.insert('learner_pathways_cache', {
+        'learnerID': learnerID,
+        'pathways_json': pathwaysJson,
+        'updated_at': DateTime.now().toIso8601String(),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
 
       debugPrint(
         "[OFFLINE_CACHE] Saved pathways cache for learnerID=$learnerID",
@@ -5995,8 +5978,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
   // Insert material form into the local database
   Future<int> insertMaterialForm(Map<String, dynamic> materialForm) async {
-    final db =
-        await database; // Open the database (replace `database` with your DB object)
+    final db = await database; // Open the database (replace `database` with your DB object)
     return await db.insert(
       'material_forms',
       materialForm,
@@ -6732,9 +6714,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
     if (unsyncedLearners.isEmpty) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('No data to sync')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('No data to sync')));
       return;
     }
 
@@ -6755,8 +6736,9 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
         Map<String, dynamic> learnerData = Map.from(learner);
         learnerData = await _prepareLearnerDataWithBase64Images(learnerData);
 
-        Map<String, dynamic>? bankData =
-            bankDetails.isNotEmpty ? Map.from(bankDetails.first) : null;
+        Map<String, dynamic>? bankData = bankDetails.isNotEmpty
+            ? Map.from(bankDetails.first)
+            : null;
 
         // Add to batch data
         allDataToSync.add({'learner': learnerData, 'bank': bankData});
@@ -6817,9 +6799,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       }
 
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
     } else {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -6852,9 +6833,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
     } catch (e) {
       debugPrint('Error submitting learner data: $e');
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Error saving data: $e')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error saving data: $e')));
     }
   }
 
@@ -7168,10 +7148,12 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       debugPrint('[SYNC] Starting learner documents sync...');
 
       // Make request to sync endpoint
-      final response = await http.get(
-        Uri.parse(AppConfig.syncLearnerDocumentsUrl),
-        headers: {'Content-Type': 'application/json'},
-      ).timeout(const Duration(seconds: 30));
+      final response = await http
+          .get(
+            Uri.parse(AppConfig.syncLearnerDocumentsUrl),
+            headers: {'Content-Type': 'application/json'},
+          )
+          .timeout(const Duration(seconds: 30));
 
       if (response.statusCode == 200) {
         final jsonData = json.decode(response.body);
@@ -7400,13 +7382,15 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
         debugPrint(
           '[SYNC-CLASS] Trying primary endpoint: syncLearnersByClassUrl',
         );
-        response = await http.get(
-          Uri.parse('${AppConfig.syncLearnersByClassUrl}?classID=$classID'),
-          headers: {
-            'Authorization': 'Bearer $token',
-            'Content-Type': 'application/json',
-          },
-        ).timeout(const Duration(seconds: 15));
+        response = await http
+            .get(
+              Uri.parse('${AppConfig.syncLearnersByClassUrl}?classID=$classID'),
+              headers: {
+                'Authorization': 'Bearer $token',
+                'Content-Type': 'application/json',
+              },
+            )
+            .timeout(const Duration(seconds: 15));
 
         if (response.statusCode != 200) {
           debugPrint(
@@ -7424,13 +7408,15 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       // Fallback to alternative endpoint if primary fails
       if (response == null) {
         debugPrint('[SYNC-CLASS] Trying fallback endpoint: getLearnersUrl');
-        response = await http.get(
-          Uri.parse('${AppConfig.getLearnersUrl}?classID=$classID'),
-          headers: {
-            'Authorization': 'Bearer $token',
-            'Content-Type': 'application/json',
-          },
-        ).timeout(const Duration(seconds: 10));
+        response = await http
+            .get(
+              Uri.parse('${AppConfig.getLearnersUrl}?classID=$classID'),
+              headers: {
+                'Authorization': 'Bearer $token',
+                'Content-Type': 'application/json',
+              },
+            )
+            .timeout(const Duration(seconds: 10));
       }
 
       if (response.statusCode == 200) {
@@ -7562,8 +7548,9 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
             for (var field in fieldsToMerge) {
               final serverValue = learner[field]?.toString();
               // Server may send IDNumber (uppercase) instead of idNumber
-              final serverValueAlt =
-                  field == 'idNumber' ? learner['IDNumber']?.toString() : null;
+              final serverValueAlt = field == 'idNumber'
+                  ? learner['IDNumber']?.toString()
+                  : null;
               final localValue = existingLearner?[field]?.toString();
 
               // Use server value if it's present and not empty, otherwise use local value
@@ -7620,8 +7607,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
               }
               if (existingLearner['isLeftHand'] != null &&
                   existingLearner['isLeftHand'].toString().isNotEmpty) {
-                fingerprintData['isLeftHand'] =
-                    existingLearner['isLeftHand'].toString();
+                fingerprintData['isLeftHand'] = existingLearner['isLeftHand']
+                    .toString();
               }
               if (existingLearner['sourceafis_template'] != null &&
                   existingLearner['sourceafis_template']
@@ -8351,13 +8338,13 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       var leftTemplate = (zkLeft != null && zkLeft.isNotEmpty)
           ? zkLeft
           : (futronicLeft != null && futronicLeft.isNotEmpty)
-              ? futronicLeft
-              : null;
+          ? futronicLeft
+          : null;
       var rightTemplate = (zkRight != null && zkRight.isNotEmpty)
           ? zkRight
           : (futronicRight != null && futronicRight.isNotEmpty)
-              ? futronicRight
-              : null;
+          ? futronicRight
+          : null;
 
       // If no templates found in standard columns, try comprehensive search
       if ((leftTemplate == null || leftTemplate.isEmpty) &&
@@ -8447,12 +8434,12 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       final template = (zkLeft != null && zkLeft.isNotEmpty)
           ? zkLeft
           : (zkRight != null && zkRight.isNotEmpty)
-              ? zkRight
-              : (futronicLeft != null && futronicLeft.isNotEmpty)
-                  ? futronicLeft
-                  : (futronicRight != null && futronicRight.isNotEmpty)
-                      ? futronicRight
-                      : null;
+          ? zkRight
+          : (futronicLeft != null && futronicLeft.isNotEmpty)
+          ? futronicLeft
+          : (futronicRight != null && futronicRight.isNotEmpty)
+          ? futronicRight
+          : null;
 
       if (template != null) {
         try {
@@ -8734,8 +8721,9 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       // Determine column name based on scanner and finger
       String columnName;
       if (scannerType == 'zkteco') {
-        columnName =
-            finger == 'left' ? 'zkteco_left_template' : 'zkteco_right_template';
+        columnName = finger == 'left'
+            ? 'zkteco_left_template'
+            : 'zkteco_right_template';
       } else if (scannerType == 'futronic') {
         columnName = finger == 'left'
             ? 'futronic_left_template'
@@ -8954,13 +8942,13 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       var leftTemplate = (zkLeft != null && zkLeft.isNotEmpty)
           ? zkLeft
           : (futronicLeft != null && futronicLeft.isNotEmpty)
-              ? futronicLeft
-              : null;
+          ? futronicLeft
+          : null;
       var rightTemplate = (zkRight != null && zkRight.isNotEmpty)
           ? zkRight
           : (futronicRight != null && futronicRight.isNotEmpty)
-              ? futronicRight
-              : null;
+          ? futronicRight
+          : null;
 
       return {'left': leftTemplate, 'right': rightTemplate};
     }
@@ -9204,7 +9192,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
   /// Get all unsynced facilitator clocking evidence
   Future<List<Map<String, dynamic>>>
-      getUnsyncedFacilitatorClockingEvidence() async {
+  getUnsyncedFacilitatorClockingEvidence() async {
     final db = await database;
     return await db.query(
       'facilitator_clocking_evidence',
@@ -9330,8 +9318,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       debugPrint('[SYNC] Querying for unsynced fingerprints...');
       final fingerprints = await db.query(
         'learnerdetails',
-        where:
-            'synced = ? AND (zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL)',
+        where: 'synced = ? AND (zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL)',
         whereArgs: [0],
       );
 
@@ -9346,8 +9333,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
           'futronic_left_template',
           'futronic_right_template',
         ],
-        where:
-            'zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL',
+        where: 'zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL',
       );
 
       debugPrint(
@@ -9378,15 +9364,18 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
         );
 
         // Check which templates exist and are not empty
-        bool hasZkTecoLeft = fingerprint['zkteco_left_template'] != null &&
+        bool hasZkTecoLeft =
+            fingerprint['zkteco_left_template'] != null &&
             (fingerprint['zkteco_left_template'] as String).isNotEmpty;
-        bool hasZkTecoRight = fingerprint['zkteco_right_template'] != null &&
+        bool hasZkTecoRight =
+            fingerprint['zkteco_right_template'] != null &&
             (fingerprint['zkteco_right_template'] as String).isNotEmpty;
-        bool hasFutronicLeft = fingerprint['futronic_left_template'] != null &&
+        bool hasFutronicLeft =
+            fingerprint['futronic_left_template'] != null &&
             (fingerprint['futronic_left_template'] as String).isNotEmpty;
         bool hasFutronicRight =
             fingerprint['futronic_right_template'] != null &&
-                (fingerprint['futronic_right_template'] as String).isNotEmpty;
+            (fingerprint['futronic_right_template'] as String).isNotEmpty;
 
         List<String> syncErrors = [];
         int successfulSyncs = 0;
@@ -9514,20 +9503,22 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
         return;
       }
 
-      final response = await http.post(
-        Uri.parse(AppConfig.buildUrl('sync_fingerprint.php')),
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Authorization':
-              'Bearer rlmss_2025_8e7d2f6e-3c4b-4c8f-b1e6-4a01a1b2e9f7',
-        },
-        body: {
-          'learner_id': learnerId.toString(),
-          'template_type':
-              templateType, // e.g., 'zkteco_left', 'futronic_right'
-          'template': template,
-        },
-      ).timeout(const Duration(seconds: 15)); // Add timeout
+      final response = await http
+          .post(
+            Uri.parse(AppConfig.buildUrl('sync_fingerprint.php')),
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'Authorization':
+                  'Bearer rlmss_2025_8e7d2f6e-3c4b-4c8f-b1e6-4a01a1b2e9f7',
+            },
+            body: {
+              'learner_id': learnerId.toString(),
+              'template_type':
+                  templateType, // e.g., 'zkteco_left', 'futronic_right'
+              'template': template,
+            },
+          )
+          .timeout(const Duration(seconds: 15)); // Add timeout
 
       debugPrint('[SYNC] Response status: ${response.statusCode}');
       debugPrint('[SYNC] Response body: ${response.body}');
@@ -9714,18 +9705,14 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
     required String assessmentDate,
   }) async {
     final db = await database;
-    return await db.insert(
-      'pothole_checklist_scanned_documents',
-      {
-        'learner_id': learnerId,
-        'assessor_id': assessorId,
-        'document_path': documentPath,
-        'assessment_date': assessmentDate,
-        'created_at': DateTime.now().toIso8601String(),
-        'synced': 0,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    return await db.insert('pothole_checklist_scanned_documents', {
+      'learner_id': learnerId,
+      'assessor_id': assessorId,
+      'document_path': documentPath,
+      'assessment_date': assessmentDate,
+      'created_at': DateTime.now().toIso8601String(),
+      'synced': 0,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   /// Get scanned document for a specific learner and assessor
@@ -9991,10 +9978,12 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
     whereClauses.add('LOWER(COALESCE(s.sdp_name, "")) = LOWER(?)');
     whereArgs.add(identifier);
 
-    final whereStatement =
-        whereClauses.map((clause) => '($clause)').join(' OR ');
+    final whereStatement = whereClauses
+        .map((clause) => '($clause)')
+        .join(' OR ');
 
-    final query = '''
+    final query =
+        '''
       SELECT 
         l.LearnerID,
         l.Name,
@@ -10149,7 +10138,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
       // Ensure required fields have default values
       final sanitizedData = Map<String, dynamic>.from(learnerData);
-      sanitizedData['synced'] = sanitizedData['synced'] ??
+      sanitizedData['synced'] =
+          sanitizedData['synced'] ??
           1; // Mark as synced since it came from server
       sanitizedData['created_at'] =
           sanitizedData['created_at'] ?? DateTime.now().toIso8601String();
@@ -10173,7 +10163,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
       // Ensure synced status is maintained
       final sanitizedData = Map<String, dynamic>.from(learnerData);
-      sanitizedData['synced'] = sanitizedData['synced'] ??
+      sanitizedData['synced'] =
+          sanitizedData['synced'] ??
           1; // Mark as synced since it came from server
       sanitizedData['updated_at'] = DateTime.now().toIso8601String();
 
@@ -10270,7 +10261,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
     double? longitude,
     double? accuracy,
     String?
-        verificationMethod, // 'face', 'fingerprint', 'security_question', 'otp'
+    verificationMethod, // 'face', 'fingerprint', 'security_question', 'otp'
     int? faceLogId,
   }) async {
     try {

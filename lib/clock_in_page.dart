@@ -539,12 +539,36 @@ class _ClockInPageState extends State<ClockInPage>
       return;
     }
 
+    // Count learners with and without IDs for the summary
+    final totalLearners = widget.learners.length;
+    final learnersWithId =
+        widget.learners.where((l) => _learnerIdNumber(l).isNotEmpty).length;
+    final learnersWithoutId = totalLearners - learnersWithId;
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Sync Biometrics'),
-        content: Text(
-          'Send ${people.length} people (facilitator + learners) to the Gendac app to fetch their biometric templates?',
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+                'Class ${widget.classID} — only learners for this class will be synced.'),
+            const SizedBox(height: 12),
+            _syncSummaryRow(
+                Icons.people, 'Total learners', '$totalLearners', Colors.grey),
+            _syncSummaryRow(Icons.check_circle, 'Will be synced (have ID)',
+                '$learnersWithId', Colors.green),
+            if (learnersWithoutId > 0)
+              _syncSummaryRow(Icons.warning_amber, 'Skipped (no ID number)',
+                  '$learnersWithoutId', Colors.orange),
+            const SizedBox(height: 8),
+            Text(
+              'Sending ${people.length} people total (including facilitator) to the Gendac app to fetch their biometric templates.',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -808,6 +832,22 @@ class _ClockInPageState extends State<ClockInPage>
       'Biometric clock-out recorded for ${_learnerName(learner)} $clockOutTime',
     );
   }
+
+  Widget _syncSummaryRow(
+          IconData icon, String label, String value, Color color) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          children: [
+            Icon(icon, size: 16, color: color),
+            const SizedBox(width: 8),
+            Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
+            Text(value,
+                style: TextStyle(
+                    fontSize: 13, fontWeight: FontWeight.bold, color: color)),
+          ],
+        ),
+      );
 
   void _showGendacInfo(String message) {
     if (!mounted) return;
@@ -6588,7 +6628,13 @@ class _ClockInPageState extends State<ClockInPage>
             'LearnerID': learnerId,
             'Name': learner['Name']?.toString() ?? 'N/A',
             'Surname': learner['Surname']?.toString() ?? 'N/A',
-            'IDNumber': learner['IDNumber']?.toString() ?? 'N/A',
+            'IDNumber': (learner['IDNumber'] ?? learner['idNumber'])
+                        ?.toString()
+                        ?.trim()
+                        .isNotEmpty ==
+                    true
+                ? (learner['IDNumber'] ?? learner['idNumber']).toString().trim()
+                : 'N/A',
             'clock_in_time': clockInTime,
             'clock_out_time': clockOutTime,
             'contact_time': contactTime,
@@ -6675,7 +6721,13 @@ class _ClockInPageState extends State<ClockInPage>
             'LearnerID': learnerId,
             'Name': learner['Name']?.toString() ?? 'N/A',
             'Surname': learner['Surname']?.toString() ?? 'N/A',
-            'IDNumber': learner['IDNumber']?.toString() ?? 'N/A',
+            'IDNumber': (learner['IDNumber'] ?? learner['idNumber'])
+                        ?.toString()
+                        ?.trim()
+                        .isNotEmpty ==
+                    true
+                ? (learner['IDNumber'] ?? learner['idNumber']).toString().trim()
+                : 'N/A',
             'clock_in_time':
                 hasClocking ? clockInTime : '', // Empty if no clocking
             'clock_out_time':
@@ -6920,15 +6972,19 @@ class _ClockInPageState extends State<ClockInPage>
         actions: [
           // 1. Biometric sync → Gendac intent
           IconButton(
-            icon: Icon(Icons.sync,
-                color: _isGendacBusy ? Colors.grey : Colors.deepOrange),
+            icon: Icon(
+              Icons.sync,
+              color: _isGendacBusy ? Colors.grey : Colors.deepOrange,
+            ),
             onPressed: _isGendacBusy ? null : _sendGendacSync,
             tooltip: 'Biometric Sync (Gendac)',
           ),
           // 2. Biometric clock-in/out → opens GendacBiometricPage
           IconButton(
-            icon: Icon(Icons.fingerprint,
-                color: _isGendacBusy ? Colors.grey : Colors.deepPurple),
+            icon: Icon(
+              Icons.fingerprint,
+              color: _isGendacBusy ? Colors.grey : Colors.deepPurple,
+            ),
             onPressed: _isGendacBusy ? null : _startGendacScan,
             tooltip: 'Biometric Clock-In/Out',
           ),
@@ -6947,8 +7003,9 @@ class _ClockInPageState extends State<ClockInPage>
                           ),
                         );
                         try {
-                          await DatabaseHelper()
-                              .syncLearnersFromServer(widget.classID);
+                          await DatabaseHelper().syncLearnersFromServer(
+                            widget.classID,
+                          );
                           await _loadLearnersFromLocalDatabase();
                           if (mounted && context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
@@ -6961,7 +7018,9 @@ class _ClockInPageState extends State<ClockInPage>
                         } catch (e) {
                           if (mounted && context.mounted) {
                             FingerprintErrorHandler.showError(
-                                context, 'Sync failed: $e');
+                              context,
+                              'Sync failed: $e',
+                            );
                           }
                         }
                       }
@@ -6977,34 +7036,48 @@ class _ClockInPageState extends State<ClockInPage>
             onSelected: (value) async {
               switch (value) {
                 case 'sync_clockins':
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
                       content: Text('Syncing offline clock-ins...'),
-                      backgroundColor: Colors.blue));
+                      backgroundColor: Colors.blue,
+                    ),
+                  );
                   await _syncOfflineClockIns(showMessages: true);
                   await _loadLearnersFromLocalDatabase();
                   break;
                 case 'sync_docs':
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
                       content: Text('Syncing documents...'),
-                      backgroundColor: Colors.blue));
+                      backgroundColor: Colors.blue,
+                    ),
+                  );
                   await _syncAllUnsyncedDocuments();
                   break;
                 case 'pull_server':
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
                       content: Text('Pulling today\'s records from server...'),
-                      backgroundColor: Colors.blue));
+                      backgroundColor: Colors.blue,
+                    ),
+                  );
                   try {
-                    await SyncService()
-                        .syncClassClockingFromServer(widget.classID);
+                    await SyncService().syncClassClockingFromServer(
+                      widget.classID,
+                    );
                     await _loadAllLearnersFromLocalDatabase();
                     if (mounted) {
                       FingerprintErrorHandler.showSuccess(
-                          context, 'Records pulled from server!');
+                        context,
+                        'Records pulled from server!',
+                      );
                     }
                   } catch (e) {
                     if (mounted) {
                       FingerprintErrorHandler.showError(
-                          context, 'Pull failed: $e');
+                        context,
+                        'Pull failed: $e',
+                      );
                     }
                   }
                   break;
@@ -7037,41 +7110,53 @@ class _ClockInPageState extends State<ClockInPage>
             },
             itemBuilder: (_) => [
               const PopupMenuItem(
-                  value: 'sync_clockins',
-                  child: ListTile(
-                      dense: true,
-                      leading: Icon(Icons.sync, color: Colors.orange),
-                      title: Text('Sync offline clock-ins'))),
+                value: 'sync_clockins',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.sync, color: Colors.orange),
+                  title: Text('Sync offline clock-ins'),
+                ),
+              ),
               const PopupMenuItem(
-                  value: 'sync_docs',
-                  child: ListTile(
-                      dense: true,
-                      leading: Icon(Icons.description, color: Colors.teal),
-                      title: Text('Sync documents'))),
+                value: 'sync_docs',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.description, color: Colors.teal),
+                  title: Text('Sync documents'),
+                ),
+              ),
               const PopupMenuItem(
-                  value: 'pull_server',
-                  child: ListTile(
-                      dense: true,
-                      leading: Icon(Icons.download, color: Colors.green),
-                      title: Text('Pull server records'))),
+                value: 'pull_server',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.download, color: Colors.green),
+                  title: Text('Pull server records'),
+                ),
+              ),
               const PopupMenuItem(
-                  value: 'queue_status',
-                  child: ListTile(
-                      dense: true,
-                      leading: Icon(Icons.info_outline),
-                      title: Text('Sync queue status'))),
+                value: 'queue_status',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.info_outline),
+                  title: Text('Sync queue status'),
+                ),
+              ),
               const PopupMenuItem(
-                  value: 'signature',
-                  child: ListTile(
-                      dense: true,
-                      leading: Icon(Icons.draw, color: Colors.purple),
-                      title: Text('Signature + Geofence'))),
+                value: 'signature',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.draw, color: Colors.purple),
+                  title: Text('Signature + Geofence'),
+                ),
+              ),
               const PopupMenuItem(
-                  value: 'mtl_session',
-                  child: ListTile(
-                      dense: true,
-                      leading: Icon(Icons.verified_user, color: Colors.blue),
-                      title: Text('MTL Session Clock-In'))),
+                value: 'mtl_session',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.verified_user, color: Colors.blue),
+                  title: Text('MTL Session Clock-In'),
+                ),
+              ),
             ],
           ),
         ],
@@ -7392,8 +7477,17 @@ class _ClockInPageState extends State<ClockInPage>
                                       DataCell(Text(surname)),
                                       DataCell(
                                         Text(
-                                          learner['IDNumber']?.toString() ??
-                                              'N/A',
+                                          ((learner['IDNumber'] ??
+                                                          learner['idNumber'])
+                                                      ?.toString()
+                                                      .trim()
+                                                      .isNotEmpty ==
+                                                  true)
+                                              ? (learner['IDNumber'] ??
+                                                      learner['idNumber'])
+                                                  .toString()
+                                                  .trim()
+                                              : 'N/A',
                                         ),
                                       ),
                                       // Fingerprint status column

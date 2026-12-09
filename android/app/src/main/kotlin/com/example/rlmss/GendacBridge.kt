@@ -106,6 +106,10 @@ object GendacBridge {
             val intent = Intent(CLOCK_IN_ACTION)
             intent.setPackage(GENDAC_PACKAGE)
             intent.addCategory(Intent.CATEGORY_DEFAULT)
+            // FLAG_ACTIVITY_SINGLE_TOP: if Gendac is already on top, deliver via
+            // onNewIntent (which preserves extras). FLAG_ACTIVITY_NEW_TASK alone
+            // can silently drop extras when the task already exists.
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             intent.putExtra(EXTRA_PAYLOAD, json)
             pendingClockIn?.let { stale ->
                 stale.error("SUPERSEDED", "A new clock-in request replaced the pending one.", null)

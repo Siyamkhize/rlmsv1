@@ -93,7 +93,7 @@ void callbackDispatcher() {
           await syncService.syncLearnerDetails();
           await syncService.syncMaterialFormsWithServer();
           await syncService.syncAcknowledgmentOfReceiptToServer();
-          await syncService.sync_inductionClocking();
+          await syncService.syncInductionClocking();
           print("Background sync completed successfully.");
           return Future.value(true);
         } else {
@@ -126,9 +126,7 @@ void callbackDispatcher() {
               fullScreenIntent: true, // Show notification prominently
             );
             const DarwinNotificationDetails iosDetails =
-                DarwinNotificationDetails(
-              badgeNumber: 1,
-            );
+                DarwinNotificationDetails(badgeNumber: 1);
             const NotificationDetails platformDetails = NotificationDetails(
               android: androidDetails,
               iOS: iosDetails,
@@ -181,12 +179,14 @@ void main() async {
 
   // DEBUG-ONLY: Allow connecting to hosts with certificate hostname mismatch (development servers)
   if (kDebugMode) {
-    HttpOverrides.global = _DevHttpOverrides(allowedHosts: {
-      AppConfig.serverHost,
-      "192.168.0.65",
-      "192.168.68.105",
-      "192.168.68.112"
-    });
+    HttpOverrides.global = _DevHttpOverrides(
+      allowedHosts: {
+        AppConfig.serverHost,
+        "192.168.0.65",
+        "192.168.68.105",
+        "192.168.68.112",
+      },
+    );
   }
 
   // Request permissions
@@ -284,12 +284,8 @@ class MyApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'rlmss',
-      theme: ThemeData(
-        primarySwatch: Colors.blue,
-      ),
-      routes: {
-        '/login': (context) => const LoginPage(),
-      },
+      theme: ThemeData(primarySwatch: Colors.blue),
+      routes: {'/login': (context) => const LoginPage()},
       home: const LoginPage(),
     );
   }
@@ -337,12 +333,14 @@ class _LoginPageState extends State<LoginPage> {
 
   Future<void> _checkConnectivity() async {
     try {
-      final List<ConnectivityResult> results =
+      final List<ConnectivityResult> result =
           await Connectivity().checkConnectivity();
       setState(() {
-        _isOffline = !results.contains(ConnectivityResult.wifi) &&
-            !results.contains(ConnectivityResult.mobile);
-        _connectivityStatus = _getStatusMessage(results);
+        _isOffline = !result.contains(ConnectivityResult.wifi) &&
+            !result.contains(ConnectivityResult.mobile);
+        _connectivityStatus = _getStatusMessage(
+          result.isNotEmpty ? result.first : ConnectivityResult.none,
+        );
       });
     } catch (e) {
       setState(() {
@@ -351,11 +349,11 @@ class _LoginPageState extends State<LoginPage> {
     }
   }
 
-  String _getStatusMessage(List<ConnectivityResult> results) {
-    if (results.isEmpty) return 'No Internet Connection';
-    if (results.contains(ConnectivityResult.wifi)) {
+  String _getStatusMessage(ConnectivityResult result) {
+    if (result == ConnectivityResult.none) return 'No Internet Connection';
+    if (result == ConnectivityResult.wifi) {
       return 'Connected via Wi-Fi';
-    } else if (results.contains(ConnectivityResult.mobile)) {
+    } else if (result == ConnectivityResult.mobile) {
       return 'Connected via Mobile Data';
     } else {
       return 'No Internet Connection';
@@ -397,13 +395,17 @@ class _LoginPageState extends State<LoginPage> {
         return;
       }
 
-      debugPrint('[OFFLINE_TOKEN] Found offline session for $email, validating...');
-      
+      debugPrint(
+        '[OFFLINE_TOKEN] Found offline session for $email, validating...',
+      );
+
       // Load session from database to check expiry
       final session = await dbHelper.loadOfflineSession(email);
-      
+
       if (session == null) {
-        debugPrint('[OFFLINE_TOKEN] Session expired or not found, clearing SharedPreferences');
+        debugPrint(
+          '[OFFLINE_TOKEN] Session expired or not found, clearing SharedPreferences',
+        );
         await prefs.remove('offline_token');
         await prefs.remove('offline_user_email');
         return;
@@ -411,7 +413,7 @@ class _LoginPageState extends State<LoginPage> {
 
       // Validate the token
       final isValid = await dbHelper.validateOfflineToken(email, token);
-      
+
       if (!isValid) {
         debugPrint('[OFFLINE_TOKEN] Token validation failed, clearing session');
         await prefs.remove('offline_token');
@@ -419,8 +421,10 @@ class _LoginPageState extends State<LoginPage> {
         return;
       }
 
-      debugPrint('[OFFLINE_TOKEN] ✅ Valid session found, auto-logging in as $email');
-      
+      debugPrint(
+        '[OFFLINE_TOKEN] ✅ Valid session found, auto-logging in as $email',
+      );
+
       // Fetch user details and navigate based on role
       // First check SDP
       final sdpEntry = await dbHelper.getSdpByEmail(email);
@@ -437,19 +441,27 @@ class _LoginPageState extends State<LoginPage> {
         int siteIDInt = int.tryParse(siteID) ?? 0;
         List classData = await dbHelper.getClassData(classID);
         List learners = await dbHelper.getLearnersForClass(siteIDInt);
-        
+
         Map<String, dynamic> offlineData = {
           'sdp_name': sdpEntry['sdp_name']?.toString() ??
               sdpEntry['client_name']?.toString() ??
               '',
           'sdp_id': sdp,
         };
-        
-        _navigateBasedOnRole(role, classID, sdp, classData, learners,
-            facilitatorId, classes, offlineData);
+
+        _navigateBasedOnRole(
+          role,
+          classID,
+          sdp,
+          classData,
+          learners,
+          facilitatorId,
+          classes,
+          offlineData,
+        );
         return;
       }
-      
+
       // Then check facilitator
       final facilitator = await dbHelper.getFacilitatorByEmail(email);
       if (facilitator != null) {
@@ -466,12 +478,23 @@ class _LoginPageState extends State<LoginPage> {
         String sdp = facilitator['sdp_name'] ?? '';
         String facilitatorId = facilitator['facilitator_id']?.toString() ?? '';
         List classes = facilitator['classes'] ?? [];
-        
-        _navigateBasedOnRole(role, classID, sdp, [], [], facilitatorId, classes, {});
+
+        _navigateBasedOnRole(
+          role,
+          classID,
+          sdp,
+          [],
+          [],
+          facilitatorId,
+          classes,
+          {},
+        );
         return;
       }
 
-      debugPrint('[OFFLINE_TOKEN] ⚠️ Session valid but user not found in database');
+      debugPrint(
+        '[OFFLINE_TOKEN] ⚠️ Session valid but user not found in database',
+      );
       await prefs.remove('offline_token');
       await prefs.remove('offline_user_email');
     } catch (e) {
@@ -480,7 +503,9 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<Map<String, dynamic>?> _attemptLogin(
-      String username, String password) async {
+    String username,
+    String password,
+  ) async {
     try {
       final response = await http.post(
         Uri.parse(AppConfig.loginUrl),
@@ -526,13 +551,14 @@ class _LoginPageState extends State<LoginPage> {
       print(result);
       await syncService.syncMaterialFormsWithServer();
       await syncService.syncAcknowledgmentOfReceiptToServer();
-      await syncService.sync_inductionClocking();
+      await syncService.syncInductionClocking();
       print("Background sync completed successfully.");
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-              content: Text('Background sync completed successfully')),
+            content: Text('Background sync completed successfully'),
+          ),
         );
       }
     } catch (syncError) {
@@ -568,10 +594,20 @@ class _LoginPageState extends State<LoginPage> {
             final token = data['auth_token'].toString();
             final prefs = await SharedPreferences.getInstance();
             await prefs.setString('auth_token', token);
+            // Also save user context so sync can be scoped correctly
+            await prefs.setString(
+                'class_id', data['classID']?.toString() ?? '');
+            await prefs.setString(
+                'facilitator_id', data['facilitator_id']?.toString() ?? '');
+            await prefs.setString('user_role', data['role']?.toString() ?? '');
             debugPrint('[LOGIN] ✅ Auth token saved successfully');
             debugPrint('[LOGIN] Token length: ${token.length}');
-            debugPrint('[LOGIN] Token first 16 chars: ${token.substring(0, token.length >= 16 ? 16 : token.length)}...');
-            debugPrint('[LOGIN] Token last 16 chars: ...${token.substring(token.length >= 16 ? token.length - 16 : 0)}');
+            debugPrint(
+              '[LOGIN] Token first 16 chars: ${token.substring(0, token.length >= 16 ? 16 : token.length)}...',
+            );
+            debugPrint(
+              '[LOGIN] Token last 16 chars: ...${token.substring(token.length >= 16 ? token.length - 16 : 0)}',
+            );
           } else {
             debugPrint('[LOGIN] ❌ WARNING: No auth_token in login response!');
           }
@@ -614,7 +650,8 @@ class _LoginPageState extends State<LoginPage> {
                     : null,
               });
               debugPrint(
-                  '[LOGIN] Saved facilitator data to local database for classID: $classID');
+                '[LOGIN] Saved facilitator data to local database for classID: $classID',
+              );
             } catch (e) {
               debugPrint('[LOGIN] Error saving facilitator data: $e');
             }
@@ -627,10 +664,12 @@ class _LoginPageState extends State<LoginPage> {
           if (classID.isNotEmpty) {
             try {
               // Ensure class data exists for offline functionality
-              await dbHelper.ensureClassDataExists(classID,
-                  className: null, // Will use default
-                  facilitatorEmail: username,
-                  facilitatorName: null);
+              await dbHelper.ensureClassDataExists(
+                classID,
+                className: null, // Will use default
+                facilitatorEmail: username,
+                facilitatorName: null,
+              );
 
               await dbHelper.syncLearnersFromServer(classID);
               print('Successfully synced learners for classID: $classID');
@@ -641,8 +680,16 @@ class _LoginPageState extends State<LoginPage> {
           }
 
           // Navigate immediately
-          _navigateBasedOnRole(role, classID, sdp, classData, learners,
-              facilitatorId, classes, data);
+          _navigateBasedOnRole(
+            role,
+            classID,
+            sdp,
+            classData,
+            learners,
+            facilitatorId,
+            classes,
+            data,
+          );
         } else {
           final message =
               (data['message']?.toString().trim().isNotEmpty == true)
@@ -652,7 +699,8 @@ class _LoginPageState extends State<LoginPage> {
         }
       } else {
         _showError(
-            'Unable to reach server or parse response. Please try again.');
+          'Unable to reach server or parse response. Please try again.',
+        );
       }
 
       setState(() {
@@ -684,8 +732,10 @@ class _LoginPageState extends State<LoginPage> {
 
       try {
         // Check SDP FIRST before checking facilitators
-        Map<String, dynamic>? sdpEntry =
-            await dbHelper.getSdp(username, password);
+        Map<String, dynamic>? sdpEntry = await dbHelper.getSdp(
+          username,
+          password,
+        );
 
         if (sdpEntry != null) {
           // ✅ SDP offline login successful - create offline session token
@@ -696,14 +746,18 @@ class _LoginPageState extends State<LoginPage> {
               final prefs = await SharedPreferences.getInstance();
               await prefs.setString('offline_token', token);
               await prefs.setString('offline_user_email', username);
-              debugPrint('[OFFLINE_TOKEN] ✅ Offline token created and stored for $username');
+              debugPrint(
+                '[OFFLINE_TOKEN] ✅ Offline token created and stored for $username',
+              );
             } else {
-              debugPrint('[OFFLINE_TOKEN] ⚠️ Failed to create offline token for $username');
+              debugPrint(
+                '[OFFLINE_TOKEN] ⚠️ Failed to create offline token for $username',
+              );
             }
           } catch (e) {
             debugPrint('[OFFLINE_TOKEN] ❌ Error creating offline token: $e');
           }
-          
+
           String role = 'sdp';
           String siteID = sdpEntry['siteID']?.toString() ?? '';
           String classID = sdpEntry['classID']?.toString() ?? '';
@@ -722,10 +776,12 @@ class _LoginPageState extends State<LoginPage> {
           if (classID.isNotEmpty) {
             try {
               // Ensure class data exists for offline functionality
-              await dbHelper.ensureClassDataExists(classID,
-                  className: null, // Will use default
-                  facilitatorEmail: username,
-                  facilitatorName: null);
+              await dbHelper.ensureClassDataExists(
+                classID,
+                className: null, // Will use default
+                facilitatorEmail: username,
+                facilitatorName: null,
+              );
 
               await dbHelper.syncLearnersFromServer(classID);
               print('Successfully synced learners for classID: $classID');
@@ -745,30 +801,46 @@ class _LoginPageState extends State<LoginPage> {
             'sdp_id': sdp,
           };
 
-          _navigateBasedOnRole(role, classID, sdp, classData, learners,
-              facilitatorId, classes, offlineData);
+          _navigateBasedOnRole(
+            role,
+            classID,
+            sdp,
+            classData,
+            learners,
+            facilitatorId,
+            classes,
+            offlineData,
+          );
         } else {
           // Check facilitator table only if not found in SDP
-          Map<String, dynamic>? facilitator =
-              await dbHelper.getFacilitator(username, password);
+          Map<String, dynamic>? facilitator = await dbHelper.getFacilitator(
+            username,
+            password,
+          );
 
           if (facilitator != null) {
             // ✅ Facilitator offline login successful - create offline session token
-            debugPrint('[OFFLINE_TOKEN] Facilitator login successful for $username');
+            debugPrint(
+              '[OFFLINE_TOKEN] Facilitator login successful for $username',
+            );
             try {
               final token = await dbHelper.createOfflineToken(username);
               if (token != null) {
                 final prefs = await SharedPreferences.getInstance();
                 await prefs.setString('offline_token', token);
                 await prefs.setString('offline_user_email', username);
-                debugPrint('[OFFLINE_TOKEN] ✅ Offline token created and stored for $username');
+                debugPrint(
+                  '[OFFLINE_TOKEN] ✅ Offline token created and stored for $username',
+                );
               } else {
-                debugPrint('[OFFLINE_TOKEN] ⚠️ Failed to create offline token for $username');
+                debugPrint(
+                  '[OFFLINE_TOKEN] ⚠️ Failed to create offline token for $username',
+                );
               }
             } catch (e) {
               debugPrint('[OFFLINE_TOKEN] ❌ Error creating offline token: $e');
             }
-            
+
             String role = facilitator['role'];
             // Normalize the role for consistent handling
             final normalizedRole = role.toLowerCase().trim();
@@ -787,8 +859,16 @@ class _LoginPageState extends State<LoginPage> {
                 facilitator['facilitator_id']?.toString() ?? '';
             List classes = facilitator['classes'] ?? [];
 
-            _navigateBasedOnRole(role, classID, sdp, classData, learners,
-                facilitatorId, classes, {});
+            _navigateBasedOnRole(
+              role,
+              classID,
+              sdp,
+              classData,
+              learners,
+              facilitatorId,
+              classes,
+              {},
+            );
           } else {
             _showError('Invalid email or password');
           }
@@ -812,7 +892,8 @@ class _LoginPageState extends State<LoginPage> {
         builder: (context) => AlertDialog(
           title: const Text('No Network Connection'),
           content: const Text(
-              'No internet connection detected. Would you like to proceed with offline login?'),
+            'No internet connection detected. Would you like to proceed with offline login?',
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(context).pop(false),
@@ -835,14 +916,15 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   void _navigateBasedOnRole(
-      String role,
-      String classID,
-      String sdp,
-      List classData,
-      List learners,
-      String facilitatorId,
-      List classes,
-      Map<String, dynamic> data) async {
+    String role,
+    String classID,
+    String sdp,
+    List classData,
+    List learners,
+    String facilitatorId,
+    List classes,
+    Map<String, dynamic> data,
+  ) async {
     // Normalize role to lowercase for consistent comparison
     final normalizedRole = role.toLowerCase().trim();
 
@@ -908,9 +990,7 @@ class _LoginPageState extends State<LoginPage> {
           Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (context) => AssessorPage(
-                facilitator_id: facilitatorId,
-              ),
+              builder: (context) => AssessorPage(facilitatorId: facilitatorId),
             ),
           );
         },
@@ -930,7 +1010,8 @@ class _LoginPageState extends State<LoginPage> {
         facilitatorName: 'ARPL Assessor',
         onSuccess: () async {
           debugPrint(
-              '[NAVIGATION] Successfully authenticated, checking fingerprint and clock-in status');
+            '[NAVIGATION] Successfully authenticated, checking fingerprint and clock-in status',
+          );
 
           // CRITICAL FIX: Use the EXACT SAME workflow as facilitators
           // Step 1: Check if assessor has fingerprints enrolled (one-time setup)
@@ -941,14 +1022,17 @@ class _LoginPageState extends State<LoginPage> {
             return;
           }
 
-          final hasFingerprints =
-              await dbHelper.facilitatorHasFingerprints(facilitatorIdInt);
+          final hasFingerprints = await dbHelper.facilitatorHasFingerprints(
+            facilitatorIdInt,
+          );
           debugPrint(
-              '[LOGIN] ARPL Assessor $facilitatorIdInt has fingerprints: $hasFingerprints');
+            '[LOGIN] ARPL Assessor $facilitatorIdInt has fingerprints: $hasFingerprints',
+          );
 
           if (!hasFingerprints) {
             debugPrint(
-                '[LOGIN] No fingerprints enrolled for assessor $facilitatorIdInt - requiring enrollment');
+              '[LOGIN] No fingerprints enrolled for assessor $facilitatorIdInt - requiring enrollment',
+            );
 
             if (!context.mounted) return;
 
@@ -982,16 +1066,19 @@ class _LoginPageState extends State<LoginPage> {
             }
 
             debugPrint(
-                '[LOGIN] ✅ Fingerprint enrollment completed for assessor $facilitatorIdInt');
+              '[LOGIN] ✅ Fingerprint enrollment completed for assessor $facilitatorIdInt',
+            );
           }
 
           // Step 2: Check if assessor has clocked in today (daily requirement)
-          final clockedInToday =
-              await dbHelper.facilitatorClockedInToday(facilitatorIdInt);
+          final clockedInToday = await dbHelper.facilitatorClockedInToday(
+            facilitatorIdInt,
+          );
 
           if (!clockedInToday) {
             debugPrint(
-                '[LOGIN] ARPL Assessor $facilitatorIdInt has NOT clocked in today - requiring clock-in');
+              '[LOGIN] ARPL Assessor $facilitatorIdInt has NOT clocked in today - requiring clock-in',
+            );
 
             if (!context.mounted) return;
 
@@ -1026,19 +1113,23 @@ class _LoginPageState extends State<LoginPage> {
             }
 
             debugPrint(
-                '[LOGIN] ✅ Clock-in completed for assessor $facilitatorIdInt');
+              '[LOGIN] ✅ Clock-in completed for assessor $facilitatorIdInt',
+            );
           } else {
             // Already clocked in today, show confirmation
-            final clockInTime =
-                await dbHelper.getFacilitatorTodayClockIn(facilitatorIdInt);
+            final clockInTime = await dbHelper.getFacilitatorTodayClockIn(
+              facilitatorIdInt,
+            );
             debugPrint(
-                '[LOGIN] ARPL Assessor $facilitatorIdInt already clocked in at $clockInTime');
+              '[LOGIN] ARPL Assessor $facilitatorIdInt already clocked in at $clockInTime',
+            );
 
             if (context.mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   content: Text(
-                      'Welcome back! Already clocked in at ${clockInTime ?? 'earlier'}'),
+                    'Welcome back! Already clocked in at ${clockInTime ?? 'earlier'}',
+                  ),
                   backgroundColor: Colors.green,
                   duration: const Duration(seconds: 2),
                 ),
@@ -1049,13 +1140,13 @@ class _LoginPageState extends State<LoginPage> {
           // Proceed to ARPL Assessor dashboard
           if (context.mounted) {
             debugPrint(
-                '[LOGIN] Proceeding to ARPL Assessor dashboard for $facilitatorIdInt');
+              '[LOGIN] Proceeding to ARPL Assessor dashboard for $facilitatorIdInt',
+            );
             Navigator.push(
               context,
               MaterialPageRoute(
-                builder: (context) => ArplAssessorPage(
-                  facilitator_id: facilitatorId,
-                ),
+                builder: (context) =>
+                    ArplAssessorPage(facilitatorId: facilitatorId),
               ),
             );
           }
@@ -1071,9 +1162,7 @@ class _LoginPageState extends State<LoginPage> {
           Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (context) => ModeratorPage(
-                facilitator_id: facilitatorId,
-              ),
+              builder: (context) => ModeratorPage(facilitatorId: facilitatorId),
             ),
           );
         },
@@ -1089,10 +1178,8 @@ class _LoginPageState extends State<LoginPage> {
           Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (context) => DashboardPage(
-                classID: classID,
-                learners: learners,
-              ),
+              builder: (context) =>
+                  DashboardPage(classID: classID, learners: learners),
             ),
           );
         },
@@ -1106,18 +1193,18 @@ class _LoginPageState extends State<LoginPage> {
       debugPrint('[OFFLINE_TOKEN] Logging out...');
       final prefs = await SharedPreferences.getInstance();
       final email = prefs.getString('offline_user_email');
-      
+
       if (email != null) {
         await dbHelper.clearOfflineSession(email);
         debugPrint('[OFFLINE_TOKEN] ✅ Cleared offline session for $email');
       }
-      
+
       await prefs.remove('offline_token');
       await prefs.remove('offline_user_email');
       await prefs.remove('auth_token');
-      
+
       debugPrint('[OFFLINE_TOKEN] ✅ Logout complete, cleared all session data');
-      
+
       // Navigate back to login page (replace the current route)
       if (mounted) {
         Navigator.of(context).pushAndRemoveUntil(
@@ -1361,8 +1448,9 @@ class _LoginPageState extends State<LoginPage> {
                                   borderRadius: BorderRadius.circular(26),
                                   boxShadow: [
                                     BoxShadow(
-                                      color: const Color(0xFF5BA4DE)
-                                          .withOpacity(0.25),
+                                      color: const Color(
+                                        0xFF5BA4DE,
+                                      ).withOpacity(0.25),
                                       blurRadius: 16,
                                       offset: const Offset(0, 8),
                                     ),
@@ -1391,10 +1479,7 @@ class _LoginPageState extends State<LoginPage> {
                                         ),
                                       ),
                                       SizedBox(width: 12),
-                                      Icon(
-                                        Icons.arrow_forward,
-                                        size: 24,
-                                      ),
+                                      Icon(Icons.arrow_forward, size: 24),
                                     ],
                                   ),
                                 ),
@@ -1500,10 +1585,7 @@ class _LoginPageState extends State<LoginPage> {
         obscureText: obscureText,
         validator:
             validator ?? (value) => value!.isEmpty ? 'Enter email' : null,
-        style: const TextStyle(
-          fontSize: 14,
-          color: Color(0xFF26364D),
-        ),
+        style: const TextStyle(fontSize: 14, color: Color(0xFF26364D)),
         decoration: InputDecoration(
           hintText: hintText,
           hintStyle: const TextStyle(
@@ -1528,11 +1610,7 @@ class _LoginPageState extends State<LoginPage> {
                 bottomRight: Radius.circular(18),
               ),
             ),
-            child: Icon(
-              prefixIcon,
-              color: Colors.white,
-              size: 22,
-            ),
+            child: Icon(prefixIcon, color: Colors.white, size: 22),
           ),
           prefixIconConstraints: const BoxConstraints(
             minWidth: 56,
@@ -1576,11 +1654,7 @@ class _LoginPageState extends State<LoginPage> {
               color: iconBackgroundColor,
               shape: BoxShape.circle,
             ),
-            child: Icon(
-              icon,
-              color: Colors.white,
-              size: 14,
-            ),
+            child: Icon(icon, color: Colors.white, size: 14),
           ),
           const SizedBox(width: 10),
           Flexible(
@@ -1621,7 +1695,8 @@ class _LoginPageState extends State<LoginPage> {
       if (result.isEmpty) {
         debugPrint('[LOGIN] No facilitator found for classID: $classID');
         debugPrint(
-            '[LOGIN] Bypassing fingerprint features, proceeding to dashboard');
+          '[LOGIN] Bypassing fingerprint features, proceeding to dashboard',
+        );
         // No facilitator in database - bypass fingerprint features
         onSuccess();
         return;
@@ -1632,9 +1707,11 @@ class _LoginPageState extends State<LoginPage> {
 
       if (facilitatorIdInt == null) {
         debugPrint(
-            '[LOGIN] facilitator_id is null in database for classID: $classID');
+          '[LOGIN] facilitator_id is null in database for classID: $classID',
+        );
         debugPrint(
-            '[LOGIN] Bypassing fingerprint features, proceeding to dashboard');
+          '[LOGIN] Bypassing fingerprint features, proceeding to dashboard',
+        );
         // No valid ID - bypass fingerprint features
         onSuccess();
         return;
@@ -1645,7 +1722,8 @@ class _LoginPageState extends State<LoginPage> {
       final fullName = '$firstName $lastName'.trim();
 
       debugPrint(
-          '[LOGIN] Found facilitator: ID=$facilitatorIdInt, Name=$fullName');
+        '[LOGIN] Found facilitator: ID=$facilitatorIdInt, Name=$fullName',
+      );
 
       // Step 0: Sync facilitator data from server (including fingerprints) if online
       if (!_isOffline) {
@@ -1661,21 +1739,25 @@ class _LoginPageState extends State<LoginPage> {
       }
 
       // Step 1: Check if facilitator has fingerprints OR face enrolled (one-time setup)
-      final hasFingerprints =
-          await dbHelper.facilitatorHasFingerprints(facilitatorIdInt);
+      final hasFingerprints = await dbHelper.facilitatorHasFingerprints(
+        facilitatorIdInt,
+      );
       debugPrint(
-          '[LOGIN] Facilitator $facilitatorIdInt has fingerprints: $hasFingerprints');
+        '[LOGIN] Facilitator $facilitatorIdInt has fingerprints: $hasFingerprints',
+      );
 
       // Check if facilitator has face enrolled (alternative to fingerprints)
       bool hasFaceEnrolled = false;
       if (!hasFingerprints) {
         try {
           final faceRepo = FacilitatorFaceRepository();
-          final checkResult =
-              await faceRepo.checkFaceEnrolled(facilitatorIdInt);
+          final checkResult = await faceRepo.checkFaceEnrolled(
+            facilitatorIdInt,
+          );
           hasFaceEnrolled = checkResult['enrolled'] == true;
           debugPrint(
-              '[LOGIN] Facilitator $facilitatorIdInt has face enrolled: $hasFaceEnrolled');
+            '[LOGIN] Facilitator $facilitatorIdInt has face enrolled: $hasFaceEnrolled',
+          );
         } catch (e) {
           debugPrint('[LOGIN] Error checking face enrollment: $e');
         }
@@ -1683,7 +1765,8 @@ class _LoginPageState extends State<LoginPage> {
 
       if (!hasFingerprints && !hasFaceEnrolled) {
         debugPrint(
-            '[LOGIN] No fingerprints or face enrolled for facilitator $facilitatorIdInt');
+          '[LOGIN] No fingerprints or face enrolled for facilitator $facilitatorIdInt',
+        );
         // Navigate to fingerprint page which will handle scanner dialog
         // If no scanner, it will automatically use face enrollment flow
         final enrolled = await Navigator.push(
@@ -1707,13 +1790,15 @@ class _LoginPageState extends State<LoginPage> {
         }
 
         // Re-check what was enrolled (in a local scope, don't reassign final variable)
-        final hasNewFingerprints =
-            await dbHelper.facilitatorHasFingerprints(facilitatorIdInt);
+        final hasNewFingerprints = await dbHelper.facilitatorHasFingerprints(
+          facilitatorIdInt,
+        );
         if (!hasNewFingerprints) {
           try {
             final faceRepo = FacilitatorFaceRepository();
-            final checkResult =
-                await faceRepo.checkFaceEnrolled(facilitatorIdInt);
+            final checkResult = await faceRepo.checkFaceEnrolled(
+              facilitatorIdInt,
+            );
             hasFaceEnrolled = checkResult['enrolled'] == true;
           } catch (e) {
             debugPrint('[LOGIN] Error re-checking face enrollment: $e');
@@ -1726,12 +1811,14 @@ class _LoginPageState extends State<LoginPage> {
       }
 
       // Step 2: Check if facilitator has clocked in today (daily requirement)
-      final clockedInToday =
-          await dbHelper.facilitatorClockedInToday(facilitatorIdInt);
+      final clockedInToday = await dbHelper.facilitatorClockedInToday(
+        facilitatorIdInt,
+      );
 
       if (!clockedInToday) {
         debugPrint(
-            '[LOGIN] Facilitator $facilitatorIdInt has NOT clocked in today');
+          '[LOGIN] Facilitator $facilitatorIdInt has NOT clocked in today',
+        );
         // Show message that clock-in is required
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1779,15 +1866,18 @@ class _LoginPageState extends State<LoginPage> {
         }
       } else {
         // Already clocked in today, show confirmation
-        final clockInTime =
-            await dbHelper.getFacilitatorTodayClockIn(facilitatorIdInt);
+        final clockInTime = await dbHelper.getFacilitatorTodayClockIn(
+          facilitatorIdInt,
+        );
         debugPrint(
-            '[LOGIN] Facilitator $facilitatorIdInt already clocked in at $clockInTime');
+          '[LOGIN] Facilitator $facilitatorIdInt already clocked in at $clockInTime',
+        );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                  'Welcome back! Already clocked in at ${clockInTime ?? 'earlier'}'),
+                'Welcome back! Already clocked in at ${clockInTime ?? 'earlier'}',
+              ),
               backgroundColor: Colors.green,
               duration: const Duration(seconds: 2),
             ),
@@ -1797,7 +1887,8 @@ class _LoginPageState extends State<LoginPage> {
 
       // Proceed to dashboard
       debugPrint(
-          '[LOGIN] Proceeding to dashboard for facilitator $facilitatorIdInt');
+        '[LOGIN] Proceeding to dashboard for facilitator $facilitatorIdInt',
+      );
       onSuccess();
     } catch (e) {
       debugPrint('[LOGIN] Error in facilitator login flow: $e');
@@ -1844,9 +1935,7 @@ class _LoginPageState extends State<LoginPage> {
                 Text('Verification Error'),
               ],
             ),
-            content: Text(
-              e.toString().replaceFirst('Exception: ', ''),
-            ),
+            content: Text(e.toString().replaceFirst('Exception: ', '')),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context),
@@ -1935,13 +2024,9 @@ class _LoginPageState extends State<LoginPage> {
               ),
               if (isClocking) ...[
                 const SizedBox(height: 16),
-                const Center(
-                  child: CircularProgressIndicator(),
-                ),
+                const Center(child: CircularProgressIndicator()),
                 const SizedBox(height: 8),
-                const Center(
-                  child: Text('Clocking in...'),
-                ),
+                const Center(child: Text('Clocking in...')),
               ],
             ],
           ),
@@ -1965,8 +2050,9 @@ class _LoginPageState extends State<LoginPage> {
                   try {
                     // Perform clock-in
                     final now = DateTime.now();
-                    final clockInTime =
-                        DateFormat('yyyy-MM-dd HH:mm:ss').format(now);
+                    final clockInTime = DateFormat(
+                      'yyyy-MM-dd HH:mm:ss',
+                    ).format(now);
                     final clockDate = DateFormat('yyyy-MM-dd').format(now);
 
                     // Save to local database
@@ -2006,7 +2092,8 @@ class _LoginPageState extends State<LoginPage> {
                         }
                       } catch (e) {
                         debugPrint(
-                            '[CLOCK_IN] Server sync failed, saved offline: $e');
+                          '[CLOCK_IN] Server sync failed, saved offline: $e',
+                        );
                       }
                     }
 
@@ -2056,8 +2143,9 @@ class _LoginPageState extends State<LoginPage> {
 
   void _showError(String message) {
     if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
     }
   }
 
@@ -2071,7 +2159,8 @@ class _LoginPageState extends State<LoginPage> {
             children: facilitators.map((facilitator) {
               return ListTile(
                 title: Text(
-                    '${facilitator['firstName']} ${facilitator['lastName']}'),
+                  '${facilitator['firstName']} ${facilitator['lastName']}',
+                ),
                 subtitle: Text('Password: ${facilitator['password']}'),
               );
             }).toList(),
@@ -2095,10 +2184,7 @@ class _CurvedLinesPainter extends CustomPainter {
   final Color color;
   final bool reverse;
 
-  _CurvedLinesPainter({
-    required this.color,
-    this.reverse = false,
-  });
+  _CurvedLinesPainter({required this.color, this.reverse = false});
 
   @override
   void paint(Canvas canvas, Size size) {

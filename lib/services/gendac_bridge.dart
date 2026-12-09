@@ -78,7 +78,8 @@ class GendacClockInResult {
 /// All payloads follow the integration spec: camelCase JSON, enums as text,
 /// the whole request serialised into the "payload" intent extra.
 class GendacBridge {
-  static const MethodChannel _channel = MethodChannel('com.example.rlmss/gendac');
+  static const MethodChannel _channel =
+      MethodChannel('com.example.rlmss/gendac');
 
   /// How long we wait for the scanning app to finish a face scan.
   static const Duration clockInTimeout = Duration(minutes: 5);
@@ -152,8 +153,8 @@ class GendacBridge {
   /// retrievable on the next launch.
   static Future<GendacClockInResult?> consumePendingClockInResult() async {
     try {
-      final raw = await _channel
-          .invokeMethod<String>('consumePendingClockInResult');
+      final raw =
+          await _channel.invokeMethod<String>('consumePendingClockInResult');
       if (raw == null || raw.isEmpty) return null;
       return GendacClockInResult.fromJson(
           (jsonDecode(raw) as Map).cast<String, dynamic>());
@@ -166,6 +167,18 @@ class GendacBridge {
   static Future<String?> currentSessionId() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString('auth_token');
+  }
+
+  /// Reads the class ID saved at login.
+  static Future<String?> currentClassId() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('class_id');
+  }
+
+  /// Reads the facilitator ID saved at login.
+  static Future<String?> currentFacilitatorId() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('facilitator_id');
   }
 }
 

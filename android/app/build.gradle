@@ -94,7 +94,8 @@ android {
     productFlavors {
         local {
             dimension "environment"
-            applicationIdSuffix ".local"
+            // No applicationIdSuffix — keep base ID (com.example.rlmss) so the
+            // Gendac biometric app can return CLOCK_IN_RESULT to the right package
             versionNameSuffix "-local"
         }
         
