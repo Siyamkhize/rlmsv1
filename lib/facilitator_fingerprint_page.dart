@@ -10,9 +10,8 @@ import 'package:sqflite/sqflite.dart';
 import 'config.dart';
 import 'utils/fingerprint_error_handler.dart';
 import 'package:signature/signature.dart';
-import 'facilitator_face_enroll_page.dart';
 import 'facilitator_face_clockin_page.dart';
-import 'repositories/facilitator_face_repository.dart';
+import 'services/gendac_bridge.dart';
 
 class FacilitatorFingerprintPage extends StatefulWidget {
   final int facilitatorId;
@@ -62,6 +61,7 @@ class _FacilitatorFingerprintPageState
   bool?
       _hasScannerAvailable; // null = not asked, true = has scanner, false = no scanner
   bool _isCheckingClockIn = true; // Track if we're checking clock-in status
+  bool _gendacClockInFailed = false; // True when Gendac scan returned false
 
   @override
   void initState() {
@@ -128,7 +128,7 @@ class _FacilitatorFingerprintPageState
       if (!alreadyClockedIn) {
         debugPrint('[FAC_CHECK] Not found locally, checking server...');
         final connectivityResult = await Connectivity().checkConnectivity();
-        if (connectivityResult.first != ConnectivityResult.none) {
+        if (!connectivityResult.contains(ConnectivityResult.none)) {
           try {
             final url = Uri.parse(
                 '${AppConfig.baseUrl}/get_facilitator_attendance.php?facilitator_id=${widget.facilitatorId}&date=$today');
@@ -163,7 +163,7 @@ class _FacilitatorFingerprintPageState
 
       if (alreadyClockedIn) {
         debugPrint(
-            '[FAC_CHECK] ✅ Already clocked in today - navigating to dashboard');
+            '[FAC_CHECK] ? Already clocked in today - navigating to dashboard');
 
         setState(() {
           _isCheckingClockIn = false;
@@ -175,17 +175,19 @@ class _FacilitatorFingerprintPageState
           if (!mounted) return;
 
           if (widget.nextRoute != null) {
+            if (!context.mounted) return;
             Navigator.pushReplacementNamed(
               context,
               widget.nextRoute!,
               arguments: widget.routeArguments,
             );
           } else {
+            if (!context.mounted) return;
             Navigator.pop(context, true);
           }
         }
       } else {
-        debugPrint('[FAC_CHECK] ❌ Not clocked in yet - syncing data first...');
+        debugPrint('[FAC_CHECK] ? Not clocked in yet - syncing data first...');
 
         // First sync fingerprint data from server, then show scanner dialog
         await _checkEnrolledThumbs();
@@ -243,6 +245,9 @@ class _FacilitatorFingerprintPageState
       return;
     }
 
+    if (!context.mounted) return;
+    // Reset failure state each time the dialog is shown
+    if (mounted) setState(() => _gendacClockInFailed = false);
     final hasScanner = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
@@ -305,28 +310,139 @@ class _FacilitatorFingerprintPageState
       debugPrint(
           '[FAC_SCANNER] Clock-in required but no scanner - using smart face clocking');
 
-      // Go directly to smart face clocking (skip enrollment check)
+      // Go directly to Gendac biometric clocking (no fingerprint scanner)
       if (mounted) {
-        final clockedIn = await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (context) => FacilitatorFaceClockInPage(
-                  facilitatorId: widget.facilitatorId,
-                  facilitatorName: widget.facilitatorName,
-                ),
+        if (!context.mounted) return;
+
+        // Load facilitator's SA ID number for Gendac
+        final db = await _databaseHelper.database;
+        final facRows = await db.query(
+          'facilitator',
+          columns: ['f_IDNumber', 'firstName', 'lastName'],
+          where: 'facilitator_id = ?',
+          whereArgs: [widget.facilitatorId],
+          limit: 1,
+        );
+
+        final facIdNumber = facRows.isNotEmpty
+            ? (facRows.first['f_IDNumber']?.toString() ?? '').trim()
+            : '';
+        final gendacInstalled = await GendacBridge.isGendacInstalled();
+
+        if (gendacInstalled &&
+            facIdNumber.isNotEmpty &&
+            facIdNumber.toLowerCase() != 'unknown') {
+          // ── Gendac biometric clock-in ──────────────────────────────────
+          debugPrint('[FAC_SCANNER] Using Gendac for clock-in');
+          final sessionId = await GendacBridge.currentSessionId();
+          final nameParts = widget.facilitatorName.trim().split(' ');
+          final firstName =
+              nameParts.isNotEmpty ? nameParts.first : widget.facilitatorName;
+          final surname =
+              nameParts.length > 1 ? nameParts.sublist(1).join(' ') : '';
+
+          GendacClockInResult? result;
+          try {
+            result = await GendacBridge.sendClockIn(
+              sessionId: sessionId,
+              requestType: GendacRequestType.clockIn,
+              person: GendacPerson(
+                idNumber: facIdNumber,
+                name: firstName,
+                surname: surname,
+                personType: 'Facilitator',
               ),
-            ) ??
-            false;
+              screen: 'login',
+            );
+          } on GendacNotInstalledException {
+            result = null;
+          } on TimeoutException {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Biometric scan timed out. Please try again.'),
+                backgroundColor: Colors.orange,
+              ));
+            }
+            setState(() => _enrollmentStatus = 'Clock-in timed out');
+            return;
+          } catch (e) {
+            debugPrint('[FAC_SCANNER] Gendac error: $e');
+            result = null;
+          }
 
-        if (!mounted) return;
+          if (!mounted) return;
 
-        if (clockedIn) {
-          // Clock-in/out successful, return to profile
-          Navigator.pop(context, true);
+          if (result != null && result.success) {
+            // Save locally
+            final saTime = DateTime.now().toUtc().add(const Duration(hours: 2));
+            final dateStr = DateFormat('yyyy-MM-dd').format(saTime);
+            final timeStr = DateFormat('HH:mm:ss').format(saTime);
+            await _databaseHelper.insertFacilitatorClocking({
+              'facilitator_id': widget.facilitatorId,
+              'clock_date': dateStr,
+              'clock_in_time': timeStr,
+              'clocking_type': 'gendac_biometric',
+              'synced': 0,
+            });
+            if (!context.mounted) return;
+            Navigator.pop(context, true);
+          } else {
+            final reason = result?.reason?.isNotEmpty == true
+                ? result!.reason!
+                : 'Biometric verification failed — face did not match.';
+            if (mounted) {
+              showDialog(
+                context: context,
+                builder: (_) => AlertDialog(
+                  title: const Row(children: [
+                    Icon(Icons.fingerprint, color: Colors.red),
+                    SizedBox(width: 8),
+                    Text('Clock-In Failed',
+                        style: TextStyle(color: Colors.red)),
+                  ]),
+                  content: Text(reason),
+                  actions: [
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.red,
+                          foregroundColor: Colors.white),
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('OK'),
+                    ),
+                  ],
+                ),
+              );
+            }
+            setState(() {
+              _enrollmentStatus = 'Clock-in failed: $reason';
+              _gendacClockInFailed = true;
+            });
+          }
         } else {
-          setState(() {
-            _enrollmentStatus = 'Clock-in/out cancelled';
-          });
+          // ── Fallback: face clock-in (Gendac not installed or no ID number)
+          debugPrint(
+              '[FAC_SCANNER] Gendac unavailable — falling back to face clock-in');
+          final clockedIn = await Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => FacilitatorFaceClockInPage(
+                    facilitatorId: widget.facilitatorId,
+                    facilitatorName: widget.facilitatorName,
+                  ),
+                ),
+              ) ??
+              false;
+
+          if (!mounted) return;
+
+          if (clockedIn) {
+            if (!context.mounted) return;
+            Navigator.pop(context, true);
+          } else {
+            setState(() {
+              _enrollmentStatus = 'Clock-in/out cancelled';
+            });
+          }
         }
       }
     }
@@ -341,8 +457,8 @@ class _FacilitatorFingerprintPageState
       final connectivityResult = await Connectivity().checkConnectivity();
       debugPrint('[FAC_SYNC] Connectivity: $connectivityResult');
 
-      if (connectivityResult.first == ConnectivityResult.none) {
-        debugPrint('[FAC_SYNC] ❌ No internet connection');
+      if (connectivityResult == ConnectivityResult.none) {
+        debugPrint('[FAC_SYNC] ? No internet connection');
         return false;
       }
 
@@ -384,26 +500,26 @@ class _FacilitatorFingerprintPageState
           debugPrint('[FAC_SYNC] Parsed result: $result');
 
           if (result['success'] == true) {
-            debugPrint('[FAC_SYNC] ✅ Server sync successful');
+            debugPrint('[FAC_SYNC] ? Server sync successful');
             return true;
           } else {
             debugPrint(
-                '[FAC_SYNC] ❌ Server returned error: ${result['message']}');
+                '[FAC_SYNC] ? Server returned error: ${result['message']}');
             return false;
           }
         } catch (parseError) {
-          debugPrint('[FAC_SYNC] ❌ JSON parse error: $parseError');
+          debugPrint('[FAC_SYNC] ? JSON parse error: $parseError');
           debugPrint('[FAC_SYNC] Raw response: ${response.body}');
           return false;
         }
       } else {
         debugPrint(
-            '[FAC_SYNC] ❌ Server returned status ${response.statusCode}');
+            '[FAC_SYNC] ? Server returned status ${response.statusCode}');
         debugPrint('[FAC_SYNC] Response body: ${response.body}');
         return false;
       }
     } catch (e) {
-      debugPrint('[FAC_SYNC] ❌ Sync error: $e');
+      debugPrint('[FAC_SYNC] ? Sync error: $e');
       debugPrint('[FAC_SYNC] Stack trace: ${StackTrace.current}');
       return false;
     } finally {
@@ -415,7 +531,7 @@ class _FacilitatorFingerprintPageState
   Future<bool> _syncClockOutToServer(Map<String, dynamic> attendance) async {
     try {
       final connectivityResult = await Connectivity().checkConnectivity();
-      if (connectivityResult.first == ConnectivityResult.none) {
+      if (connectivityResult.contains(ConnectivityResult.none)) {
         debugPrint('[FAC_SYNC] No internet connection');
         return false;
       }
@@ -546,7 +662,7 @@ class _FacilitatorFingerprintPageState
           '[FAC_SYNC] Checking connectivity for facilitator data sync...');
       final connectivityResult = await Connectivity().checkConnectivity();
 
-      if (connectivityResult.first == ConnectivityResult.none) {
+      if (connectivityResult == ConnectivityResult.none) {
         debugPrint('[FAC_SYNC] Offline - using local data only');
         return;
       }
@@ -605,10 +721,10 @@ class _FacilitatorFingerprintPageState
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
 
-          debugPrint('[FAC_SYNC] ✅ Synced facilitator data to local database');
+          debugPrint('[FAC_SYNC] ? Synced facilitator data to local database');
         } else {
           debugPrint(
-              '[FAC_SYNC] ⚠️ Facilitator ${widget.facilitatorId} not found on server');
+              '[FAC_SYNC] ?? Facilitator ${widget.facilitatorId} not found on server');
         }
       } else {
         debugPrint('[FAC_SYNC] Server returned status ${response.statusCode}');
@@ -796,6 +912,7 @@ class _FacilitatorFingerprintPageState
             '[FAC_FP] Template matches $matchedTemplate - this appears to be the same finger!');
         if (mounted) {
           // Show dialog to ask if user wants to replace existing template
+          if (!context.mounted) return;
           final shouldReplace = await showDialog<bool>(
             context: context,
             builder: (BuildContext context) {
@@ -1053,7 +1170,7 @@ class _FacilitatorFingerprintPageState
         // Save to local database first
         debugPrint('[FAC_CLOCK] Step 1: Saving to local database...');
         await _databaseHelper.insertFacilitatorClocking(attendance);
-        debugPrint('[FAC_CLOCK] ✅ Saved clock-in to local database');
+        debugPrint('[FAC_CLOCK] ? Saved clock-in to local database');
 
         // Check connectivity
         debugPrint('[FAC_CLOCK] Step 2: Checking connectivity...');
@@ -1062,7 +1179,7 @@ class _FacilitatorFingerprintPageState
 
         // Try to sync to server
         bool synced = false;
-        if (connectivityResult.first != ConnectivityResult.none) {
+        if (connectivityResult != ConnectivityResult.none) {
           debugPrint('[FAC_CLOCK] Step 3: Online - attempting server sync...');
           try {
             synced = await _syncClockInToServer(attendance);
@@ -1081,19 +1198,19 @@ class _FacilitatorFingerprintPageState
               if (todayAttendance != null) {
                 await _databaseHelper.updateFacilitatorClocking(
                     todayAttendance['clocking_id'], {'synced': 1});
-                debugPrint('[FAC_CLOCK] ✅ Updated local record as synced');
+                debugPrint('[FAC_CLOCK] ? Updated local record as synced');
               } else {
                 debugPrint(
-                    '[FAC_CLOCK] ⚠️ No attendance record found to update');
+                    '[FAC_CLOCK] ?? No attendance record found to update');
               }
               debugPrint(
-                  '[FAC_CLOCK] ✅ Clock-in synced to server successfully');
+                  '[FAC_CLOCK] ? Clock-in synced to server successfully');
             } else {
               debugPrint(
-                  '[FAC_CLOCK] ❌ Server sync failed - saved locally only');
+                  '[FAC_CLOCK] ? Server sync failed - saved locally only');
             }
           } catch (e) {
-            debugPrint('[FAC_CLOCK] ❌ Error syncing to server: $e');
+            debugPrint('[FAC_CLOCK] ? Error syncing to server: $e');
             debugPrint('[FAC_CLOCK] Stack trace: ${StackTrace.current}');
           }
         } else {
@@ -1113,6 +1230,7 @@ class _FacilitatorFingerprintPageState
           debugPrint('[FAC_CLOCK] Step 6: Navigating back to main...');
           // Always return true to indicate successful clock-in
           // This allows main.dart to proceed to dashboard
+          if (!context.mounted) return;
           Navigator.pop(context, true);
         }
       } else if (_clockingAction == 'out') {
@@ -1178,6 +1296,7 @@ class _FacilitatorFingerprintPageState
             FingerprintErrorHandler.showInfo(
                 context, 'Clock-out saved locally! Contact time: $contactTime');
           }
+          if (!context.mounted) return;
           Navigator.pop(context, true);
         }
       }
@@ -1253,14 +1372,14 @@ class _FacilitatorFingerprintPageState
       });
 
       if (isConnected) {
-        debugPrint('[FAC_FP] ✅ Scanner initialized: $detectedScanner');
+        debugPrint('[FAC_FP] ? Scanner initialized: $detectedScanner');
         FingerprintErrorHandler.showSuccess(
             context, 'Scanner connected: $detectedScanner');
 
         // Check enrolled thumbs after scanner is confirmed
         await _checkEnrolledThumbs();
       } else {
-        debugPrint('[FAC_FP] ❌ No scanner detected');
+        debugPrint('[FAC_FP] ? No scanner detected');
         FingerprintErrorHandler.showError(context,
             'Scanner not connected. Please check USB connection and try again.');
       }
@@ -1337,7 +1456,7 @@ class _FacilitatorFingerprintPageState
         '[FAC_CLOCK] Current state - isClocking: $_isClocking, isEnrolling: $_isEnrolling, enrollmentInProgress: $_enrollmentInProgress');
 
     if (_isClocking || _isEnrolling || _enrollmentInProgress) {
-      debugPrint('[FAC_CLOCK] ❌ Operation already in progress');
+      debugPrint('[FAC_CLOCK] ? Operation already in progress');
       FingerprintErrorHandler.showInfo(
           context, 'Please wait for current operation to complete');
       return;
@@ -1351,7 +1470,7 @@ class _FacilitatorFingerprintPageState
     debugPrint('[FAC_CLOCK] Has fingerprints: $hasFingerprints');
 
     if (!hasFingerprints) {
-      debugPrint('[FAC_CLOCK] ❌ No fingerprints enrolled');
+      debugPrint('[FAC_CLOCK] ? No fingerprints enrolled');
       FingerprintErrorHandler.showError(
           context, 'Please enroll at least one fingerprint first');
       return;
@@ -1383,12 +1502,12 @@ class _FacilitatorFingerprintPageState
         debugPrint(
             '[FAC_CLOCK] Futronic template selected: ${template != null ? 'Found (${template.length} chars)' : 'Not found'}');
       } else {
-        debugPrint('[FAC_CLOCK] ❌ No active scanner detected: $_activeScanner');
+        debugPrint('[FAC_CLOCK] ? No active scanner detected: $_activeScanner');
       }
 
       if (template == null || template.isEmpty) {
         debugPrint(
-            '[FAC_CLOCK] ❌ No fingerprint template found for active scanner');
+            '[FAC_CLOCK] ? No fingerprint template found for active scanner');
         throw Exception('No fingerprint template found for active scanner');
       }
 
@@ -1403,7 +1522,7 @@ class _FacilitatorFingerprintPageState
               await _fingerprintService.verify('left', template).timeout(
             const Duration(seconds: 30),
             onTimeout: () {
-              debugPrint('[FAC_CLOCK] ❌ ZKTeco verification timeout');
+              debugPrint('[FAC_CLOCK] ? ZKTeco verification timeout');
               throw Exception('Verification timeout - please try again');
             },
           );
@@ -1411,11 +1530,11 @@ class _FacilitatorFingerprintPageState
           debugPrint('[FAC_CLOCK] ZKTeco verification result: $verifyResult');
 
           if (verifyResult == true) {
-            debugPrint('[FAC_CLOCK] ✅ ZKTeco verification successful!');
+            debugPrint('[FAC_CLOCK] ? ZKTeco verification successful!');
             // Manually trigger the clocking process since we got the result directly
             await _performClocking();
           } else {
-            debugPrint('[FAC_CLOCK] ❌ ZKTeco verification failed');
+            debugPrint('[FAC_CLOCK] ? ZKTeco verification failed');
             if (mounted) {
               setState(() {
                 _isClocking = false;
@@ -1427,7 +1546,7 @@ class _FacilitatorFingerprintPageState
             }
           }
         } catch (e) {
-          debugPrint('[FAC_CLOCK] ❌ ZKTeco verification error: $e');
+          debugPrint('[FAC_CLOCK] ? ZKTeco verification error: $e');
           if (mounted) {
             setState(() {
               _isClocking = false;
@@ -1459,7 +1578,7 @@ class _FacilitatorFingerprintPageState
               .timeout(
             const Duration(seconds: 30),
             onTimeout: () {
-              debugPrint('[FAC_CLOCK] ❌ Futronic verification timeout');
+              debugPrint('[FAC_CLOCK] ? Futronic verification timeout');
               throw Exception('Verification timeout - please try again');
             },
           );
@@ -1467,11 +1586,11 @@ class _FacilitatorFingerprintPageState
           debugPrint('[FAC_CLOCK] Futronic verification result: $verifyResult');
 
           if (verifyResult == true) {
-            debugPrint('[FAC_CLOCK] ✅ Futronic verification successful!');
+            debugPrint('[FAC_CLOCK] ? Futronic verification successful!');
             // Manually trigger the clocking process since we got the result directly
             await _performClocking();
           } else {
-            debugPrint('[FAC_CLOCK] ❌ Futronic verification failed');
+            debugPrint('[FAC_CLOCK] ? Futronic verification failed');
             if (mounted) {
               setState(() {
                 _isClocking = false;
@@ -1483,7 +1602,7 @@ class _FacilitatorFingerprintPageState
             }
           }
         } catch (e) {
-          debugPrint('[FAC_CLOCK] ❌ Futronic verification error: $e');
+          debugPrint('[FAC_CLOCK] ? Futronic verification error: $e');
           if (mounted) {
             setState(() {
               _isClocking = false;
@@ -1514,7 +1633,7 @@ class _FacilitatorFingerprintPageState
     debugPrint('[FAC_SIGNATURE] Facilitator ID: ${widget.facilitatorId}');
 
     if (_isClocking || _isEnrolling || _enrollmentInProgress) {
-      debugPrint('[FAC_SIGNATURE] ❌ Operation already in progress');
+      debugPrint('[FAC_SIGNATURE] ? Operation already in progress');
       FingerprintErrorHandler.showInfo(
           context, 'Please wait for current operation to complete');
       return;
@@ -1572,6 +1691,7 @@ class _FacilitatorFingerprintPageState
             TextButton(
               onPressed: () {
                 _signatureController?.clear();
+                if (!context.mounted) return;
               },
               child: const Text('Clear'),
             ),
@@ -1579,6 +1699,7 @@ class _FacilitatorFingerprintPageState
               onPressed: () {
                 _signatureController?.dispose();
                 _signatureController = null;
+                if (!context.mounted) return;
                 Navigator.of(dialogContext).pop(false);
               },
               child: const Text('Cancel'),
@@ -1592,6 +1713,7 @@ class _FacilitatorFingerprintPageState
                   );
                   return;
                 }
+                if (!context.mounted) return;
                 Navigator.of(dialogContext).pop(true);
               },
               style: ElevatedButton.styleFrom(
@@ -1621,9 +1743,9 @@ class _FacilitatorFingerprintPageState
         // Perform the clocking without fingerprint verification
         await _performClocking();
         debugPrint(
-            '[FAC_SIGNATURE] ✅ Signature clock $action completed successfully');
+            '[FAC_SIGNATURE] ? Signature clock $action completed successfully');
       } catch (e) {
-        debugPrint('[FAC_SIGNATURE] ❌ Error during signature clocking: $e');
+        debugPrint('[FAC_SIGNATURE] ? Error during signature clocking: $e');
         if (mounted) {
           setState(() {
             _isClocking = false;
@@ -1644,6 +1766,7 @@ class _FacilitatorFingerprintPageState
   }
 
   void _showProceedDialog() {
+    if (!context.mounted) return;
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -1654,14 +1777,17 @@ class _FacilitatorFingerprintPageState
         actions: [
           TextButton(
             onPressed: () {
+              if (!context.mounted) return;
               Navigator.pop(context); // Close dialog
               if (widget.nextRoute != null) {
+                if (!context.mounted) return;
                 Navigator.pushReplacementNamed(
                   context,
                   widget.nextRoute!,
                   arguments: widget.routeArguments,
                 );
               } else {
+                if (!context.mounted) return;
                 Navigator.pop(context, true);
               }
             },
@@ -1674,15 +1800,14 @@ class _FacilitatorFingerprintPageState
 
   @override
   Widget build(BuildContext context) {
-    return WillPopScope(
-      onWillPop: () async {
+    return PopScope(
+      canPop: !widget.requireClockIn,
+      onPopInvokedWithResult: (bool didPop, dynamic result) {
         // Prevent back navigation if clock-in is required
-        if (widget.requireClockIn) {
+        if (!didPop && widget.requireClockIn) {
           FingerprintErrorHandler.showInfo(
               context, 'Please clock in before proceeding');
-          return false;
         }
-        return true;
       },
       child: Scaffold(
         appBar: AppBar(
@@ -1804,6 +1929,58 @@ class _FacilitatorFingerprintPageState
                       ),
                     ),
                     const SizedBox(height: 24),
+                    // Gendac clock-in failed — show blocked message and retry button
+                    if (_gendacClockInFailed) ...[
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.red.shade300),
+                        ),
+                        child: Column(
+                          children: [
+                            const Icon(Icons.block,
+                                color: Colors.red, size: 48),
+                            const SizedBox(height: 12),
+                            const Text(
+                              'Access Denied',
+                              style: TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.red),
+                            ),
+                            const SizedBox(height: 8),
+                            const Text(
+                              'Biometric verification failed.\nYou must successfully scan to access the dashboard.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.red),
+                            ),
+                            const SizedBox(height: 16),
+                            ElevatedButton.icon(
+                              onPressed: () {
+                                setState(() {
+                                  _gendacClockInFailed = false;
+                                  _enrollmentStatus =
+                                      'Tap "Try Again" to retry biometric scan.';
+                                });
+                                _askScannerAvailability();
+                              },
+                              icon: const Icon(Icons.fingerprint),
+                              label: const Text('Try Again'),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.deepPurple,
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 32, vertical: 12),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                    ],
                     // Show fingerprint enrollment only if scanner is available
                     if (_hasScannerAvailable == true &&
                         _activeScanner != 'none') ...[

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'package:http/http.dart' as http;
@@ -6,6 +7,7 @@ import 'database_helper.dart';
 import 'learner_material_selection_page.dart';
 import 'config.dart';
 import 'services/fingerprint_service.dart';
+import 'services/gendac_bridge.dart';
 // import 'package:geolocator/geolocator.dart';  // Uncomment when geolocator is fixed
 
 class LearningMaterialFormPage extends StatefulWidget {
@@ -556,7 +558,7 @@ class _LearningMaterialFormPageState extends State<LearningMaterialFormPage> {
     setState(() => isVerifying = true);
 
     try {
-      // STEP 1: Check geofencing (location within 50 meters)
+      // STEP 1: Check geofencing (unchanged)
       debugPrint('[VERIFY] Step 1: Checking geofencing...');
       bool isWithinRadius = await _checkLocationAndRadius();
       if (!isWithinRadius) {
@@ -565,91 +567,92 @@ class _LearningMaterialFormPageState extends State<LearningMaterialFormPage> {
       }
       debugPrint('[VERIFY] ✓ Geofencing check passed');
 
-      // STEP 2: Re-detect scanner when button is clicked (this should trigger USB permission)
-      debugPrint('[VERIFY] Step 2: Re-detecting scanner on button click...');
-      debugPrint('[VERIFY] Current scanner state: $activeScanner');
+      // STEP 2: Gendac EquipmentAcknowledgement instead of fingerprint scanner
+      final gendacInstalled = await GendacBridge.isGendacInstalled();
 
-      // Force re-detection to trigger USB permission dialog
-      setState(() => activeScanner = 'none');
-      await _detectScanner();
-
-      // Check if scanner is available after detection
-      if (activeScanner == 'none') {
+      if (!gendacInstalled) {
         _showError(
-            'No fingerprint scanner detected. Please connect a scanner and try again.');
+            'The Gendac biometric app is not installed. Cannot verify equipment acknowledgement.');
         setState(() => isVerifying = false);
         return;
       }
 
-      debugPrint('[VERIFY] Scanner detected: $activeScanner');
+      // Build the learner's ID number and name from the map
+      final rawId =
+          (learner['IDNumber'] ?? learner['idNumber'] ?? '').toString().trim();
+      final idNumber =
+          (rawId.isEmpty || rawId.toLowerCase() == 'unknown' || rawId == 'N/A')
+              ? ''
+              : rawId;
+      final fullName = (learner['FullName'] ??
+              '${learner['Name'] ?? ''} ${learner['Surname'] ?? ''}'.trim())
+          .toString()
+          .trim();
+      final nameParts = fullName.split(' ');
+      final firstName = nameParts.isNotEmpty ? nameParts.first : fullName;
+      final surname =
+          nameParts.length > 1 ? nameParts.sublist(1).join(' ') : '';
 
-      // STEP 3: Show progress dialog and verify fingerprint
-      showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (BuildContext context) {
-          return const AlertDialog(
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                CircularProgressIndicator(),
-                SizedBox(height: 16),
-                Text('Verifying fingerprint...'),
-              ],
-            ),
-          );
-        },
-      );
-
-      // Get learner's fingerprint template from database
-      final dbHelper = DatabaseHelper();
-      final db = await dbHelper.database;
-
-      final learnerData = await db.query(
-        'learnerdetails',
-        where: 'IDNumber = ?',
-        whereArgs: [learner['IDNumber']],
-      );
-
-      if (learnerData.isEmpty) {
-        Navigator.pop(context); // Close progress dialog
-        _showError('Learner not found in database');
-        return;
-      }
-
-      final learnerRecord = learnerData.first;
-      String? enrolledTemplate;
-
-      // Try to get template based on active scanner
-      if (activeScanner == 'futronic') {
-        enrolledTemplate = learnerRecord['futronic_left_template'] as String? ??
-            learnerRecord['futronic_right_template'] as String?;
-      } else {
-        enrolledTemplate = learnerRecord['zkteco_left_template'] as String? ??
-            learnerRecord['zkteco_right_template'] as String?;
-      }
-
-      if (enrolledTemplate == null || enrolledTemplate.isEmpty) {
-        Navigator.pop(context); // Close progress dialog
-        _showError('No fingerprint enrolled for ${learner['FullName']}');
-        return;
-      }
-
-      // Capture and verify fingerprint
-      bool verified = await _captureAndVerifyFingerprint(enrolledTemplate);
-
-      Navigator.pop(context); // Close progress dialog
-
-      if (verified) {
-        // Save material issuance
-        await _saveMaterialIssuance(learner);
-      } else {
+      if (idNumber.isEmpty) {
         _showError(
-            'Fingerprint verification failed for ${learner['FullName']}');
+            '${fullName.isNotEmpty ? fullName : 'This learner'} has no ID number on record. Cannot verify via Gendac.');
+        setState(() => isVerifying = false);
+        return;
       }
+
+      // Show scanning indicator
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+                'Opening Gendac for equipment acknowledgement — $fullName...'),
+            backgroundColor: Colors.deepPurple,
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      }
+
+      final sessionId = await GendacBridge.currentSessionId();
+
+      GendacClockInResult result;
+      try {
+        result = await GendacBridge.sendClockIn(
+          sessionId: sessionId,
+          requestType: GendacRequestType.equipmentAcknowledgement,
+          person: GendacPerson(
+            idNumber: idNumber,
+            name: firstName,
+            surname: surname,
+            personType: 'Learner',
+          ),
+          screen: 'materials',
+        );
+      } on GendacNotInstalledException {
+        _showError('The Gendac app is not installed on this device.');
+        setState(() => isVerifying = false);
+        return;
+      } on TimeoutException {
+        _showError('Biometric scan timed out. Please try again.');
+        setState(() => isVerifying = false);
+        return;
+      }
+
+      if (!result.success) {
+        final reason = result.reason?.isNotEmpty == true
+            ? result.reason!
+            : 'Biometric verification failed — the scan did not match.';
+        _showError('Equipment acknowledgement failed for $fullName: $reason');
+        setState(() => isVerifying = false);
+        return;
+      }
+
+      debugPrint(
+          '[VERIFY] ✓ Gendac EquipmentAcknowledgement succeeded for $fullName');
+
+      // STEP 3: Save material issuance (unchanged — only reached on verified success)
+      await _saveMaterialIssuance(learner);
     } catch (e) {
-      Navigator.pop(context); // Close progress dialog
-      debugPrint('Error in fingerprint verification: $e');
+      debugPrint('Error in equipment acknowledgement: $e');
       _showError('Verification error: $e');
     } finally {
       setState(() => isVerifying = false);

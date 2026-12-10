@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'dart:io';
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
@@ -20,6 +21,7 @@ import 'ModeratorPage.dart';
 import 'facilitator_fingerprint_page.dart';
 import 'facilitator_face_enroll_page.dart';
 import 'facilitator_face_clockin_page.dart';
+import 'services/gendac_bridge.dart';
 import 'finance_dashboard.dart';
 import 'logistics_dashboard.dart';
 import 'utils/global_error_handler.dart';
@@ -1832,6 +1834,42 @@ class _LoginPageState extends State<LoginPage> {
 
         bool clockedIn = false;
 
+        // Check if Gendac is installed — use it first (biometric via Gendac)
+        final gendacInstalled = await GendacBridge.isGendacInstalled();
+
+        if (gendacInstalled) {
+          // Fetch the facilitator's SA ID number for Gendac
+          final facDetails = await dbHelper.getFacilitatorDetailsByClassID(
+            classID,
+          );
+          final facIdNumber =
+              (facDetails['f_IDNumber'] ?? '').toString().trim();
+
+          if (facIdNumber.isEmpty || facIdNumber.toLowerCase() == 'unknown') {
+            debugPrint(
+              '[LOGIN] Facilitator has no ID number — falling back to face/fingerprint',
+            );
+            // Fall through to existing face/fingerprint flow below
+          } else {
+            debugPrint(
+              '[LOGIN] Using Gendac biometric for facilitator clock-in',
+            );
+            clockedIn = await _facilitatorGendacClockIn(
+              facilitatorIdInt: facilitatorIdInt,
+              facilitatorName: fullName.isNotEmpty ? fullName : facilitatorName,
+              facilitatorIdNumber: facIdNumber,
+            );
+            if (!mounted) return;
+            if (!clockedIn) {
+              _showError('Clock-in is required to access the dashboard');
+              return;
+            }
+            onSuccess();
+            return;
+          }
+        }
+
+        // Fallback: use face verification or fingerprint (existing flow)
         // Use face verification if face is enrolled, otherwise use fingerprint
         if (hasFaceEnrolled) {
           debugPrint('[LOGIN] Using face verification for clock-in');
@@ -1895,6 +1933,106 @@ class _LoginPageState extends State<LoginPage> {
       // If any error occurs, bypass fingerprint and go to dashboard
       debugPrint('[LOGIN] Error occurred, bypassing fingerprint features');
       onSuccess();
+    }
+  }
+
+  // ── Gendac biometric clock-in for facilitator ───────────────────────────
+  // Sends a ClockInRequest to the Gendac app for the facilitator, waits for
+  // the result, and saves the clocking record locally on success.
+  Future<bool> _facilitatorGendacClockIn({
+    required int facilitatorIdInt,
+    required String facilitatorName,
+    required String facilitatorIdNumber,
+  }) async {
+    try {
+      debugPrint('[FAC_GENDAC] Sending ClockIn intent to Gendac');
+
+      final nameParts = facilitatorName.trim().split(' ');
+      final firstName =
+          nameParts.isNotEmpty ? nameParts.first : facilitatorName;
+      final surname =
+          nameParts.length > 1 ? nameParts.sublist(1).join(' ') : '';
+
+      final sessionId = await GendacBridge.currentSessionId();
+
+      final result = await GendacBridge.sendClockIn(
+        sessionId: sessionId,
+        requestType: GendacRequestType.clockIn,
+        person: GendacPerson(
+          idNumber: facilitatorIdNumber,
+          name: firstName,
+          surname: surname,
+          personType: 'Facilitator',
+        ),
+        screen: 'login',
+      );
+
+      if (!result.success) {
+        final reason = result.reason?.isNotEmpty == true
+            ? result.reason!
+            : 'Biometric verification failed — face did not match.';
+        debugPrint('[FAC_GENDAC] Clock-in failed: $reason');
+        if (mounted) {
+          showDialog(
+            context: context,
+            builder: (_) => AlertDialog(
+              title: const Row(children: [
+                Icon(Icons.fingerprint, color: Colors.red),
+                SizedBox(width: 8),
+                Text('Clock-In Failed', style: TextStyle(color: Colors.red)),
+              ]),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(facilitatorName,
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 8),
+                  Text(reason),
+                ],
+              ),
+              actions: [
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.red,
+                      foregroundColor: Colors.white),
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('OK'),
+                ),
+              ],
+            ),
+          );
+        }
+        return false;
+      }
+
+      // ✅ Save facilitator clock-in locally
+      final saTime = DateTime.now().toUtc().add(const Duration(hours: 2));
+      final dateStr = DateFormat('yyyy-MM-dd').format(saTime);
+      final timeStr = DateFormat('HH:mm:ss').format(saTime);
+
+      await dbHelper.insertFacilitatorClocking({
+        'facilitator_id': facilitatorIdInt,
+        'clock_date': dateStr,
+        'clock_in_time': timeStr,
+        'clocking_type': 'gendac_biometric',
+        'synced': 0,
+      });
+
+      debugPrint('[FAC_GENDAC] Facilitator clocked in via Gendac at $timeStr');
+      return true;
+    } on TimeoutException {
+      debugPrint('[FAC_GENDAC] Scan timed out');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Biometric scan timed out. Please try again.'),
+          backgroundColor: Colors.orange,
+        ));
+      }
+      return false;
+    } catch (e) {
+      debugPrint('[FAC_GENDAC] Error: $e');
+      return false;
     }
   }
 
