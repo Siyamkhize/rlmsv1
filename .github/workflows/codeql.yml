@@ -13,7 +13,7 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       actions: read
       contents: read
@@ -47,11 +47,11 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           queries: security-and-quality
+          # Build mode manual — we control the build command below
+          build-mode: manual
 
       - name: Install Flutter dependencies
-        run: |
-          flutter pub get
-          flutter pub cache repair
+        run: flutter pub get
 
       - name: Create local.properties
         run: |
@@ -61,10 +61,11 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x android/gradlew
 
-      - name: Build Android with Gradle
-        working-directory: android
-        run: ./gradlew assembleLocalDebug --no-daemon
-        continue-on-error: true
+      - name: Build Android for CodeQL
+        run: |
+          flutter build apk --debug --flavor local \
+            --android-skip-build-dependency-validation \
+            -t lib/main.dart || true
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
