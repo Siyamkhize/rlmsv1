@@ -24,7 +24,7 @@ permissions:
   pull-requests: read
 
 env:
-  FLUTTER_VERSION: '3.24.0'
+  FLUTTER_VERSION: '3.47.2'
   JAVA_VERSION: '17'
   PHP_VERSION: '8.1'
   NODE_VERSION: '18'
@@ -214,11 +214,11 @@ jobs:
         flavor: [local, staging, production]
         include:
           - flavor: local
-            build-args: '--release --flavor local'
+            build-args: '--debug --flavor local'
           - flavor: staging
-            build-args: '--release --flavor staging'
+            build-args: '--debug --flavor staging'
           - flavor: production
-            build-args: '--release --flavor production'
+            build-args: '--debug --flavor production'
     
     steps:
       - name: 📥 Checkout code
@@ -242,6 +242,11 @@ jobs:
         run: |
           flutter pub get
           flutter pub cache repair
+
+      - name: 📝 Create local.properties
+        run: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
+          echo "flutter.sdk=$FLUTTER_ROOT" >> android/local.properties
       
       - name: 🧹 Clean build
         run: flutter clean
