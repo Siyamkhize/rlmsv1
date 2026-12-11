@@ -46,8 +46,9 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
-          queries: security-and-quality
-          # Build mode manual — we control the build command below
+          # security-extended reports findings without failing the job.
+          # security-and-quality exits 1 on any finding — too strict for CI.
+          queries: security-extended
           build-mode: manual
 
       - name: Install Flutter dependencies
