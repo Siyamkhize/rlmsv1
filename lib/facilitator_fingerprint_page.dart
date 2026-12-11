@@ -11,6 +11,7 @@ import 'config.dart';
 import 'utils/fingerprint_error_handler.dart';
 import 'package:signature/signature.dart';
 import 'facilitator_face_clockin_page.dart';
+import 'services/gendac_bridge.dart';
 
 class FacilitatorFingerprintPage extends StatefulWidget {
   final int facilitatorId;
@@ -60,6 +61,7 @@ class _FacilitatorFingerprintPageState
   bool?
       _hasScannerAvailable; // null = not asked, true = has scanner, false = no scanner
   bool _isCheckingClockIn = true; // Track if we're checking clock-in status
+  bool _gendacClockInFailed = false; // True when Gendac scan returned false
 
   @override
   void initState() {
@@ -244,6 +246,8 @@ class _FacilitatorFingerprintPageState
     }
 
     if (!context.mounted) return;
+    // Reset failure state each time the dialog is shown
+    if (mounted) setState(() => _gendacClockInFailed = false);
     final hasScanner = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
@@ -306,30 +310,139 @@ class _FacilitatorFingerprintPageState
       debugPrint(
           '[FAC_SCANNER] Clock-in required but no scanner - using smart face clocking');
 
-      // Go directly to smart face clocking (skip enrollment check)
+      // Go directly to Gendac biometric clocking (no fingerprint scanner)
       if (mounted) {
         if (!context.mounted) return;
-        final clockedIn = await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (context) => FacilitatorFaceClockInPage(
-                  facilitatorId: widget.facilitatorId,
-                  facilitatorName: widget.facilitatorName,
-                ),
+
+        // Load facilitator's SA ID number for Gendac
+        final db = await _databaseHelper.database;
+        final facRows = await db.query(
+          'facilitator',
+          columns: ['f_IDNumber', 'firstName', 'lastName'],
+          where: 'facilitator_id = ?',
+          whereArgs: [widget.facilitatorId],
+          limit: 1,
+        );
+
+        final facIdNumber = facRows.isNotEmpty
+            ? (facRows.first['f_IDNumber']?.toString() ?? '').trim()
+            : '';
+        final gendacInstalled = await GendacBridge.isGendacInstalled();
+
+        if (gendacInstalled &&
+            facIdNumber.isNotEmpty &&
+            facIdNumber.toLowerCase() != 'unknown') {
+          // ── Gendac biometric clock-in ──────────────────────────────────
+          debugPrint('[FAC_SCANNER] Using Gendac for clock-in');
+          final sessionId = await GendacBridge.currentSessionId();
+          final nameParts = widget.facilitatorName.trim().split(' ');
+          final firstName =
+              nameParts.isNotEmpty ? nameParts.first : widget.facilitatorName;
+          final surname =
+              nameParts.length > 1 ? nameParts.sublist(1).join(' ') : '';
+
+          GendacClockInResult? result;
+          try {
+            result = await GendacBridge.sendClockIn(
+              sessionId: sessionId,
+              requestType: GendacRequestType.clockIn,
+              person: GendacPerson(
+                idNumber: facIdNumber,
+                name: firstName,
+                surname: surname,
+                personType: 'Facilitator',
               ),
-            ) ??
-            false;
+              screen: 'login',
+            );
+          } on GendacNotInstalledException {
+            result = null;
+          } on TimeoutException {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Biometric scan timed out. Please try again.'),
+                backgroundColor: Colors.orange,
+              ));
+            }
+            setState(() => _enrollmentStatus = 'Clock-in timed out');
+            return;
+          } catch (e) {
+            debugPrint('[FAC_SCANNER] Gendac error: $e');
+            result = null;
+          }
 
-        if (!mounted) return;
+          if (!mounted) return;
 
-        if (clockedIn) {
-          // Clock-in/out successful, return to profile
-          if (!context.mounted) return;
-          Navigator.pop(context, true);
+          if (result != null && result.success) {
+            // Save locally
+            final saTime = DateTime.now().toUtc().add(const Duration(hours: 2));
+            final dateStr = DateFormat('yyyy-MM-dd').format(saTime);
+            final timeStr = DateFormat('HH:mm:ss').format(saTime);
+            await _databaseHelper.insertFacilitatorClocking({
+              'facilitator_id': widget.facilitatorId,
+              'clock_date': dateStr,
+              'clock_in_time': timeStr,
+              'clocking_type': 'gendac_biometric',
+              'synced': 0,
+            });
+            if (!context.mounted) return;
+            Navigator.pop(context, true);
+          } else {
+            final reason = result?.reason?.isNotEmpty == true
+                ? result!.reason!
+                : 'Biometric verification failed — face did not match.';
+            if (mounted) {
+              showDialog(
+                context: context,
+                builder: (_) => AlertDialog(
+                  title: const Row(children: [
+                    Icon(Icons.fingerprint, color: Colors.red),
+                    SizedBox(width: 8),
+                    Text('Clock-In Failed',
+                        style: TextStyle(color: Colors.red)),
+                  ]),
+                  content: Text(reason),
+                  actions: [
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.red,
+                          foregroundColor: Colors.white),
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('OK'),
+                    ),
+                  ],
+                ),
+              );
+            }
+            setState(() {
+              _enrollmentStatus = 'Clock-in failed: $reason';
+              _gendacClockInFailed = true;
+            });
+          }
         } else {
-          setState(() {
-            _enrollmentStatus = 'Clock-in/out cancelled';
-          });
+          // ── Fallback: face clock-in (Gendac not installed or no ID number)
+          debugPrint(
+              '[FAC_SCANNER] Gendac unavailable — falling back to face clock-in');
+          final clockedIn = await Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (context) => FacilitatorFaceClockInPage(
+                    facilitatorId: widget.facilitatorId,
+                    facilitatorName: widget.facilitatorName,
+                  ),
+                ),
+              ) ??
+              false;
+
+          if (!mounted) return;
+
+          if (clockedIn) {
+            if (!context.mounted) return;
+            Navigator.pop(context, true);
+          } else {
+            setState(() {
+              _enrollmentStatus = 'Clock-in/out cancelled';
+            });
+          }
         }
       }
     }
@@ -1816,6 +1929,58 @@ class _FacilitatorFingerprintPageState
                       ),
                     ),
                     const SizedBox(height: 24),
+                    // Gendac clock-in failed — show blocked message and retry button
+                    if (_gendacClockInFailed) ...[
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.red.shade300),
+                        ),
+                        child: Column(
+                          children: [
+                            const Icon(Icons.block,
+                                color: Colors.red, size: 48),
+                            const SizedBox(height: 12),
+                            const Text(
+                              'Access Denied',
+                              style: TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.red),
+                            ),
+                            const SizedBox(height: 8),
+                            const Text(
+                              'Biometric verification failed.\nYou must successfully scan to access the dashboard.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.red),
+                            ),
+                            const SizedBox(height: 16),
+                            ElevatedButton.icon(
+                              onPressed: () {
+                                setState(() {
+                                  _gendacClockInFailed = false;
+                                  _enrollmentStatus =
+                                      'Tap "Try Again" to retry biometric scan.';
+                                });
+                                _askScannerAvailability();
+                              },
+                              icon: const Icon(Icons.fingerprint),
+                              label: const Text('Try Again'),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.deepPurple,
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 32, vertical: 12),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                    ],
                     // Show fingerprint enrollment only if scanner is available
                     if (_hasScannerAvailable == true &&
                         _activeScanner != 'none') ...[

@@ -69,7 +69,7 @@ android {
                 applicationId = "com.example.rlmss"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdkVersion = 23  // Required by flutter_doc_scanner (play-services-mlkit-document-scanner)
+        minSdkVersion = 24  // geolocator_android 4.6.2 requires 24
         targetSdk = 35
         versionCode = 8
         versionName = "1.0.6+8"
@@ -94,7 +94,8 @@ android {
     productFlavors {
         local {
             dimension "environment"
-            applicationIdSuffix ".local"
+            // No applicationIdSuffix — keep base ID (com.example.rlmss) so the
+            // Gendac biometric app can return CLOCK_IN_RESULT to the right package
             versionNameSuffix "-local"
         }
         

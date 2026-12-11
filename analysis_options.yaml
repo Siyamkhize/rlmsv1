@@ -69,3 +69,11 @@ analyzer:
     - "lib/generated/**"
     - "**/.dart_tool/**"
     - "**/test/**"
+    - build/**
+    - android/**
+    - ios/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
+    - packages/**

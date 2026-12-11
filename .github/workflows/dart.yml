@@ -13,34 +13,37 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
+          flutter-version: '3.47.2'
           channel: 'stable'
-      
+
       - name: Install dependencies
         run: flutter pub get
-      
+
       - name: Verify formatting
         run: dart format --output=none --set-exit-if-changed .
         continue-on-error: true
-      
+
       - name: Analyze project source
         run: |
-          flutter analyze --no-fatal-infos 2>&1 | tee analyze.log
-          ERROR_COUNT=$(grep -c "error -" analyze.log || true)
-          WARNING_COUNT=$(grep -c "warning -" analyze.log || true)
-          echo "Errors: $ERROR_COUNT, Warnings: $WARNING_COUNT"
-          if [ $ERROR_COUNT -gt 0 ]; then
+          flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee analyze.log
+          # Count only hard errors (not warnings or infos)
+          ERROR_COUNT=$(grep -c "^  error -" analyze.log || true)
+          WARNING_COUNT=$(grep -c "^  warning -" analyze.log || true)
+          INFO_COUNT=$(grep -c "^   info -" analyze.log || true)
+          echo "Errors: $ERROR_COUNT, Warnings: $WARNING_COUNT, Infos: $INFO_COUNT"
+          if [ "$ERROR_COUNT" -gt 0 ]; then
             echo "❌ Analysis failed with $ERROR_COUNT error(s)"
+            grep "^  error -" analyze.log
             exit 1
           else
-            echo "✅ Analysis passed (warnings are non-blocking)"
+            echo "✅ Analysis passed (warnings and infos are non-blocking)"
             exit 0
           fi
-  
+
   build:
     name: Build APK
     runs-on: ubuntu-latest
@@ -51,35 +54,34 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
+          flutter-version: '3.47.2'
           channel: 'stable'
-      
+
       - name: Set up Java
         uses: actions/setup-java@v3
         with:
           distribution: 'zulu'
           java-version: '17'
-      
+
       - name: Install dependencies
         run: |
           flutter pub get
           flutter pub cache repair
-      
+
       - name: Clean build
         run: flutter clean
-      
+
       - name: Build APK (${{ matrix.flavor }})
         run: flutter build apk --release --flavor ${{ matrix.flavor }}
         continue-on-error: true
-      
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         if: success()
         with:
           name: apk-${{ matrix.flavor }}
           path: build/app/outputs/flutter-apk/*.apk
-

@@ -1,19 +1,29 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:http/http.dart' as http;
+
 import 'dart:convert';
 import 'dart:collection';
 import 'dart:io'; // Added for File operations
+
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart' show ConflictAlgorithm;
+
 import 'utils/sqflite_platform.dart';
 import 'utils/connectivity_utils.dart';
+
 import 'package:intl/intl.dart';
 import 'package:geolocator/geolocator.dart';
+
 import 'dart:async';
 import 'dart:math' as math;
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_doc_scanner/flutter_doc_scanner.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:signature/signature.dart'; // Added for signature capture
 import 'package:path_provider/path_provider.dart'; // Added for file paths
+
 import 'EnrollmentPage.dart';
 import 'services/fingerprint_service.dart';
 import 'services/secure_location_service.dart'; // Added for future location improvements
@@ -38,6 +48,8 @@ import 'config.dart';
 import 'utils/learner_profile_validation.dart';
 import 'mixins/learner_clockin_gates_mixin.dart';
 import 'services/learner_document_clockin_service.dart';
+import 'services/gendac_bridge.dart';
+import 'gendac_biometric_page.dart';
 
 // Extension must be top-level
 extension StringCasingExtension on String {
@@ -441,6 +453,425 @@ class _ClockInPageState extends State<ClockInPage>
     Map<String, dynamic> attendance,
   ) async {
     return await syncSingleClockOut(attendance);
+  }
+
+  // ======================= Gendac biometric integration =======================
+  // Sends the SyncRequest / ClockInRequest to the Gendac scanning app
+  // (za.co.mtl.rlms) and records attendance from the returned result.
+
+  static const _gendacTag = '[GENDAC]';
+  bool _isGendacBusy = false;
+
+  String _learnerName(dynamic l) => (l['name'] ?? l['Name'] ?? '').toString();
+  String _learnerSurname(dynamic l) =>
+      (l['surname'] ?? l['Surname'] ?? '').toString();
+  String _learnerIdNumber(dynamic l) {
+    final v = (l['id_number'] ??
+            l['idNumber'] ??
+            l['IdNumber'] ??
+            l['IDNumber'] ??
+            '')
+        .toString()
+        .trim();
+    if (v.isEmpty || v.toLowerCase() == 'unknown') return '';
+    return v;
+  }
+
+  String _learnerId(dynamic l) =>
+      (l['learner_id'] ?? l['LearnerID'] ?? l['learnerId'] ?? '').toString();
+
+  /// 'Sync Biometrics' app bar action: sends the facilitator + all learners of
+  /// this class to the Gendac app so their faceprints can be fetched.
+  Future<void> _sendGendacSync() async {
+    if (_isGendacBusy) {
+      _showGendacInfo('A biometric operation is already in progress.');
+      return;
+    }
+    final installed = await GendacBridge.isGendacInstalled();
+    if (!installed) {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+      return;
+    }
+    final sessionId = await GendacBridge.currentSessionId();
+    if (sessionId == null || sessionId.isEmpty) {
+      _showGendacError(
+        'No active session. Please log in again to get a session token.',
+      );
+      return;
+    }
+
+    // People = facilitator (with a recorded ID number) + the class learners.
+    final people = <GendacPerson>[];
+    try {
+      final facilitator = await DatabaseHelper().getFacilitatorDetailsByClassID(
+        widget.classID,
+      );
+      final facId = (facilitator['f_IDNumber'] ?? '').toString();
+      if (facId.isNotEmpty) {
+        people.add(
+          GendacPerson(
+            idNumber: facId,
+            name: (facilitator['firstName'] ?? '').toString(),
+            surname: (facilitator['lastName'] ?? '').toString(),
+            personType: 'Facilitator',
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('[$_gendacTag] Could not load facilitator details: $e');
+    }
+    for (final l in widget.learners) {
+      final idNumber = _learnerIdNumber(l);
+      if (idNumber.isEmpty) continue;
+      people.add(
+        GendacPerson(
+          idNumber: idNumber,
+          name: _learnerName(l),
+          surname: _learnerSurname(l),
+          personType: 'Learner',
+        ),
+      );
+    }
+    if (people.isEmpty) {
+      _showGendacError('No people with ID numbers found for this class.');
+      return;
+    }
+
+    // Count learners with and without IDs for the summary
+    final totalLearners = widget.learners.length;
+    final learnersWithId =
+        widget.learners.where((l) => _learnerIdNumber(l).isNotEmpty).length;
+    final learnersWithoutId = totalLearners - learnersWithId;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Sync Biometrics'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+                'Class ${widget.classID} — only learners for this class will be synced.'),
+            const SizedBox(height: 12),
+            _syncSummaryRow(
+                Icons.people, 'Total learners', '$totalLearners', Colors.grey),
+            _syncSummaryRow(Icons.check_circle, 'Will be synced (have ID)',
+                '$learnersWithId', Colors.green),
+            if (learnersWithoutId > 0)
+              _syncSummaryRow(Icons.warning_amber, 'Skipped (no ID number)',
+                  '$learnersWithoutId', Colors.orange),
+            const SizedBox(height: 8),
+            Text(
+              'Sending ${people.length} people total (including facilitator) to the Gendac app to fetch their biometric templates.',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Start Sync'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    setState(() => _isGendacBusy = true);
+    _showGendacInfo('Biometric sync running in the Gendac app...');
+    try {
+      final result = await GendacBridge.sendSync(
+        sessionId: sessionId,
+        people: people,
+      );
+      if (result.success) {
+        _showGendacSuccess('Biometric sync completed successfully.');
+      } else {
+        _showGendacError(
+          'Biometric sync failed: ${result.reason ?? 'unknown reason'}',
+        );
+      }
+    } on GendacNotInstalledException {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+    } on TimeoutException {
+      _showGendacError(
+        'Biometric sync timed out. The Gendac app did not respond in time.',
+      );
+    } catch (e) {
+      _showGendacError('Biometric sync failed: $e');
+    } finally {
+      if (mounted) setState(() => _isGendacBusy = false);
+    }
+  }
+
+  /// 'Biometric Clock-In' app bar action: pick a learner, pick the request
+  /// type, then let the Gendac app verify their face.
+  /// 'Biometric Clock-In' app bar action — navigate to the full biometric page.
+  Future<void> _startGendacScan() async {
+    if (_isGendacBusy) {
+      _showGendacInfo('A biometric operation is already in progress.');
+      return;
+    }
+    final installed = await GendacBridge.isGendacInstalled();
+    if (!installed) {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+      return;
+    }
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GendacBiometricPage(
+          classID: widget.classID,
+          learners: List.from(widget.learners),
+          isConnected: _isConnected,
+        ),
+      ),
+    );
+    // Refresh clocking state when returning from the biometric page.
+    await _loadLearnersFromLocalDatabase();
+  }
+
+  Future<void> _runGendacScan(dynamic learner, String requestType) async {
+    final learnerId = _learnerId(learner);
+    final idNumber = _learnerIdNumber(learner);
+
+    setState(() => _isGendacBusy = true);
+    _showGendacInfo(
+      'Face scan running in the Gendac app for ${_learnerName(learner)}...',
+    );
+
+    try {
+      final sessionId = await GendacBridge.currentSessionId();
+      final result = await GendacBridge.sendClockIn(
+        sessionId: sessionId,
+        requestType: requestType,
+        person: GendacPerson(
+          idNumber: idNumber,
+          name: _learnerName(learner),
+          surname: _learnerSurname(learner),
+          personType: 'Learner',
+        ),
+        screen: 'clock_in:${widget.classID}',
+      );
+
+      if (!result.success) {
+        _showGendacError(
+          'Biometric scan failed: ${result.reason ?? 'unknown reason'}',
+        );
+        return;
+      }
+
+      switch (requestType) {
+        case 'ClockIn':
+          await _recordGendacClockIn(learner, learnerId);
+          break;
+        case 'ClockOut':
+          await _recordGendacClockOut(learner, learnerId);
+          break;
+        default:
+          // RandomClock / EquipmentAcknowledgement: the Gendac app records
+          // these against the session; nothing to store locally.
+          _showGendacSuccess(
+            'Biometric $requestType verified for ${_learnerName(learner)}.',
+          );
+      }
+    } on GendacNotInstalledException {
+      _showGendacError(
+        'The Gendac biometric app is not installed on this device.',
+      );
+    } on TimeoutException {
+      _showGendacError(
+        'Biometric scan timed out. The Gendac app did not return a result.',
+      );
+    } catch (e) {
+      _showGendacError('Biometric scan failed: $e');
+    } finally {
+      if (mounted) setState(() => _isGendacBusy = false);
+    }
+  }
+
+  Future<Position?> _positionForGendac() async {
+    try {
+      return await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 20),
+        ),
+      );
+    } catch (e) {
+      debugPrint('[$_gendacTag] High accuracy GPS failed, trying cached: $e');
+      try {
+        return await Geolocator.getLastKnownPosition();
+      } catch (_) {
+        return null;
+      }
+    }
+  }
+
+  Future<void> _recordGendacClockIn(dynamic learner, String learnerId) async {
+    final now = DateTime.now();
+    final clockInTime = DateFormat('HH:mm:ss').format(now);
+    final clockDate = DateFormat('yyyy-MM-dd').format(now);
+    final position = await _positionForGendac();
+
+    final attendance = {
+      'LearnerID': learnerId,
+      'clock_in_time': clockInTime,
+      'clock_out_time': '',
+      'contact_time': '',
+      'clock_date': clockDate,
+      'classID': widget.classID,
+      'synced': 0,
+      'user_latitude': position?.latitude.toString() ?? '0',
+      'user_longitude': position?.longitude.toString() ?? '0',
+      'user_accuracy': position?.accuracy.toString() ?? '0',
+    };
+
+    try {
+      final db = await DatabaseHelper().database;
+      await db.insert(
+          'learner_clocking',
+          {
+            'LearnerID': learnerId,
+            'ClassID': widget.classID,
+            'clock_in_time': clockInTime,
+            'clock_date': clockDate,
+            'latitude': position?.latitude ?? 0,
+            'longitude': position?.longitude ?? 0,
+            'gps_accuracy': position?.accuracy ?? 0,
+            'clocking_type': 'gendac_biometric',
+            'synced': 0,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace);
+    } catch (e) {
+      debugPrint('[$_gendacTag] Local clock-in insert failed: $e');
+    }
+
+    if (_isConnected) {
+      try {
+        final synced = await syncSingleClockIn(attendance);
+        if (synced) {
+          final db = await DatabaseHelper().database;
+          await db.update(
+            'learner_clocking',
+            {'synced': 1},
+            where: 'LearnerID = ? AND clock_date = ?',
+            whereArgs: [learnerId, clockDate],
+          );
+        }
+      } catch (e) {
+        debugPrint(
+          '[$_gendacTag] Server sync of biometric clock-in failed: $e',
+        );
+      }
+    }
+
+    if (mounted) {
+      setState(() => clockInTimes[learnerId] = clockInTime);
+    }
+    _showGendacSuccess(
+      'Biometric clock-in recorded for ${_learnerName(learner)} $clockInTime',
+    );
+  }
+
+  Future<void> _recordGendacClockOut(dynamic learner, String learnerId) async {
+    final now = DateTime.now();
+    final clockOutTime = DateFormat('HH:mm:ss').format(now);
+    final clockDate = DateFormat('yyyy-MM-dd').format(now);
+    final position = await _positionForGendac();
+
+    try {
+      final db = await DatabaseHelper().database;
+      await db.update(
+        'learner_clocking',
+        {'clock_out_time': clockOutTime},
+        where: 'LearnerID = ? AND clock_date = ?',
+        whereArgs: [learnerId, clockDate],
+      );
+    } catch (e) {
+      debugPrint('[$_gendacTag] Local clock-out update failed: $e');
+    }
+
+    final attendance = {
+      'LearnerID': learnerId,
+      'clock_in_time': clockInTimes[learnerId] ?? '',
+      'clock_out_time': clockOutTime,
+      'clock_date': clockDate,
+      'classID': widget.classID,
+      'synced': 0,
+      'user_latitude': position?.latitude.toString() ?? '0',
+      'user_longitude': position?.longitude.toString() ?? '0',
+      'user_accuracy': position?.accuracy.toString() ?? '0',
+    };
+    if (_isConnected) {
+      try {
+        await syncSingleClockOut(attendance);
+      } catch (e) {
+        debugPrint(
+          '[$_gendacTag] Server sync of biometric clock-out failed: $e',
+        );
+      }
+    }
+
+    if (mounted) {
+      setState(() => clockOutTimes[learnerId] = clockOutTime);
+    }
+    _showGendacSuccess(
+      'Biometric clock-out recorded for ${_learnerName(learner)} $clockOutTime',
+    );
+  }
+
+  Widget _syncSummaryRow(
+          IconData icon, String label, String value, Color color) =>
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          children: [
+            Icon(icon, size: 16, color: color),
+            const SizedBox(width: 8),
+            Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
+            Text(value,
+                style: TextStyle(
+                    fontSize: 13, fontWeight: FontWeight.bold, color: color)),
+          ],
+        ),
+      );
+
+  void _showGendacInfo(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.blue),
+    );
+  }
+
+  void _showGendacSuccess(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.green),
+    );
+  }
+
+  void _showGendacError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: Colors.red,
+        duration: const Duration(seconds: 5),
+      ),
+    );
   }
 
   // Manual connectivity refresh
@@ -4420,9 +4851,8 @@ class _ClockInPageState extends State<ClockInPage>
   }
 
   Future<void> _handleDocumentReupload(String learnerId, String docName) async {
-    await LearnerDocumentClockInService(
-      context,
-    ).scanAndSaveDocument(learnerId, docName, replaceExisting: true);
+    await LearnerDocumentClockInService(context)
+        .scanAndSaveDocument(learnerId, docName, replaceExisting: true);
   }
 
   Future<Map<String, dynamic>> _getDetailedDocumentStatuses(
@@ -6198,7 +6628,13 @@ class _ClockInPageState extends State<ClockInPage>
             'LearnerID': learnerId,
             'Name': learner['Name']?.toString() ?? 'N/A',
             'Surname': learner['Surname']?.toString() ?? 'N/A',
-            'IDNumber': learner['IDNumber']?.toString() ?? 'N/A',
+            'IDNumber': (learner['IDNumber'] ?? learner['idNumber'])
+                        ?.toString()
+                        ?.trim()
+                        .isNotEmpty ==
+                    true
+                ? (learner['IDNumber'] ?? learner['idNumber']).toString().trim()
+                : 'N/A',
             'clock_in_time': clockInTime,
             'clock_out_time': clockOutTime,
             'contact_time': contactTime,
@@ -6285,7 +6721,13 @@ class _ClockInPageState extends State<ClockInPage>
             'LearnerID': learnerId,
             'Name': learner['Name']?.toString() ?? 'N/A',
             'Surname': learner['Surname']?.toString() ?? 'N/A',
-            'IDNumber': learner['IDNumber']?.toString() ?? 'N/A',
+            'IDNumber': (learner['IDNumber'] ?? learner['idNumber'])
+                        ?.toString()
+                        ?.trim()
+                        .isNotEmpty ==
+                    true
+                ? (learner['IDNumber'] ?? learner['idNumber']).toString().trim()
+                : 'N/A',
             'clock_in_time':
                 hasClocking ? clockInTime : '', // Empty if no clocking
             'clock_out_time':
@@ -6528,93 +6970,31 @@ class _ClockInPageState extends State<ClockInPage>
         backgroundColor: Colors.transparent,
         foregroundColor: Colors.black,
         actions: [
+          // 1. Biometric sync → Gendac intent
           IconButton(
-            icon: const Icon(Icons.sync, color: Colors.orange),
-            onPressed: _isConnected
-                ? () async {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Syncing offline data...'),
-                        backgroundColor: Colors.blue,
-                      ),
-                    );
-                    await _syncOfflineClockIns(showMessages: true);
-                    await _loadLearnersFromLocalDatabase();
-                  }
-                : null,
-            tooltip: 'Sync Clock-ins',
+            icon: Icon(
+              Icons.sync,
+              color: _isGendacBusy ? Colors.grey : Colors.deepOrange,
+            ),
+            onPressed: _isGendacBusy ? null : _sendGendacSync,
+            tooltip: 'Biometric Sync (Gendac)',
           ),
+          // 2. Biometric clock-in/out → opens GendacBiometricPage
           IconButton(
-            icon: const Icon(Icons.description, color: Colors.teal),
-            onPressed: _isConnected
-                ? () async {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Syncing unsynced documents...'),
-                        backgroundColor: Colors.blue,
-                      ),
-                    );
-                    await _syncAllUnsyncedDocuments();
-                  }
-                : null,
-            tooltip: 'Sync Docs',
+            icon: Icon(
+              Icons.fingerprint,
+              color: _isGendacBusy ? Colors.grey : Colors.deepPurple,
+            ),
+            onPressed: _isGendacBusy ? null : _startGendacScan,
+            tooltip: 'Biometric Clock-In/Out',
           ),
-          IconButton(
-            icon: const Icon(Icons.download, color: Colors.green),
-            onPressed: _isConnected
-                ? () async {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Syncing current day records from server...',
-                        ),
-                        backgroundColor: Colors.blue,
-                      ),
-                    );
-                    try {
-                      final syncService = SyncService();
-                      await syncService.syncClassClockingFromServer(
-                        widget.classID,
-                      );
-                      await _loadAllLearnersFromLocalDatabase();
-                      if (mounted) {
-                        if (!context.mounted) return;
-                        FingerprintErrorHandler.showSuccess(
-                          context,
-                          'Current day records synced from server!',
-                        );
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        if (!context.mounted) return;
-                        FingerprintErrorHandler.showError(
-                          context,
-                          'Failed to sync current day records from server',
-                        );
-                      }
-                    }
-                  }
-                : null,
-            tooltip: 'Pull Server Records',
-          ),
+          // 3. Refresh learners from server
           Builder(
             builder: (context) {
-              debugPrint('[BUTTON] Refresh button enabled: $_isConnected');
               return IconButton(
                 icon: const Icon(Icons.refresh, color: Colors.orange),
                 onPressed: _isConnected
                     ? () async {
-                        debugPrint(
-                          '[BUTTON] ========================================',
-                        );
-                        debugPrint(
-                          '[BUTTON] REFRESH BUTTON PRESSED - Starting sync',
-                        );
-                        debugPrint('[BUTTON] classID: ${widget.classID}');
-                        debugPrint(
-                          '[BUTTON] ========================================',
-                        );
-
                         if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
@@ -6623,26 +7003,11 @@ class _ClockInPageState extends State<ClockInPage>
                           ),
                         );
                         try {
-                          debugPrint(
-                            '[BUTTON] Creating DatabaseHelper instance...',
-                          );
-                          final dbHelper = DatabaseHelper();
-                          debugPrint(
-                            '[BUTTON] DatabaseHelper created, calling syncLearnersFromServer...',
-                          );
-
-                          await dbHelper.syncLearnersFromServer(widget.classID);
-
-                          debugPrint(
-                            '[BUTTON] syncLearnersFromServer completed, loading from local DB...',
+                          await DatabaseHelper().syncLearnersFromServer(
+                            widget.classID,
                           );
                           await _loadLearnersFromLocalDatabase();
-                          debugPrint(
-                            '[BUTTON] _loadLearnersFromLocalDatabase completed',
-                          );
-
-                          if (mounted) {
-                            if (!context.mounted) return;
+                          if (mounted && context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
                                 content: Text('Learners synced successfully'),
@@ -6650,13 +7015,8 @@ class _ClockInPageState extends State<ClockInPage>
                               ),
                             );
                           }
-                        } catch (e, stackTrace) {
-                          debugPrint('[BUTTON] !!!!! EXCEPTION CAUGHT !!!!!');
-                          debugPrint('[BUTTON] Error: $e');
-                          debugPrint('[BUTTON] Stack trace: $stackTrace');
-
-                          if (mounted) {
-                            if (!context.mounted) return;
+                        } catch (e) {
+                          if (mounted && context.mounted) {
                             FingerprintErrorHandler.showError(
                               context,
                               'Sync failed: $e',
@@ -6669,63 +7029,135 @@ class _ClockInPageState extends State<ClockInPage>
               );
             },
           ),
-          IconButton(
-            icon: const Icon(Icons.info_outline),
-            onPressed: () {
-              _showQueueStatus();
+          // 4. Overflow menu — less-used actions
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert),
+            tooltip: 'More',
+            onSelected: (value) async {
+              switch (value) {
+                case 'sync_clockins':
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Syncing offline clock-ins...'),
+                      backgroundColor: Colors.blue,
+                    ),
+                  );
+                  await _syncOfflineClockIns(showMessages: true);
+                  await _loadLearnersFromLocalDatabase();
+                  break;
+                case 'sync_docs':
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Syncing documents...'),
+                      backgroundColor: Colors.blue,
+                    ),
+                  );
+                  await _syncAllUnsyncedDocuments();
+                  break;
+                case 'pull_server':
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Pulling today\'s records from server...'),
+                      backgroundColor: Colors.blue,
+                    ),
+                  );
+                  try {
+                    await SyncService().syncClassClockingFromServer(
+                      widget.classID,
+                    );
+                    await _loadAllLearnersFromLocalDatabase();
+                    if (mounted) {
+                      FingerprintErrorHandler.showSuccess(
+                        context,
+                        'Records pulled from server!',
+                      );
+                    }
+                  } catch (e) {
+                    if (mounted) {
+                      FingerprintErrorHandler.showError(
+                        context,
+                        'Pull failed: $e',
+                      );
+                    }
+                  }
+                  break;
+                case 'queue_status':
+                  _showQueueStatus();
+                  break;
+                case 'signature':
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => SignatureGeofenceClockInPage(
+                        classID: widget.classID,
+                        learners: List.from(widget.learners),
+                      ),
+                    ),
+                  );
+                  break;
+                case 'mtl_session':
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => MtlSessionClockInPage(
+                        classID: widget.classID,
+                        learners: List.from(widget.learners),
+                      ),
+                    ),
+                  );
+                  break;
+              }
             },
-            tooltip: 'View Sync Queue Status',
-          ),
-          IconButton(
-            icon: const Icon(Icons.edit, color: Colors.blue),
-            onPressed: () {
-              // Temporarily disabled - BackupClockInPage import issue
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('Backup clock-in temporarily disabled'),
+            itemBuilder: (_) => [
+              const PopupMenuItem(
+                value: 'sync_clockins',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.sync, color: Colors.orange),
+                  title: Text('Sync offline clock-ins'),
                 ),
-              );
-              // Navigator.push(
-              //   context,
-              //   MaterialPageRoute(
-              //     builder: (context) => BackupClockInPage(
-              //       classID: widget.classID,
-              //       learners: widget.learners,
-              //     ),
-              //   ),
-              // );
-            },
-            tooltip: 'Backup Clock-In (Face + Signature)',
-          ),
-          IconButton(
-            icon: const Icon(Icons.draw, color: Colors.purple),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => SignatureGeofenceClockInPage(
-                    classID: widget.classID,
-                    learners: List.from(widget.learners),
-                  ),
+              ),
+              const PopupMenuItem(
+                value: 'sync_docs',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.description, color: Colors.teal),
+                  title: Text('Sync documents'),
                 ),
-              );
-            },
-            tooltip: 'Signature + Geofence Clock-In',
-          ),
-          IconButton(
-            icon: const Icon(Icons.verified_user, color: Colors.blue),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => MtlSessionClockInPage(
-                    classID: widget.classID,
-                    learners: List.from(widget.learners),
-                  ),
+              ),
+              const PopupMenuItem(
+                value: 'pull_server',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.download, color: Colors.green),
+                  title: Text('Pull server records'),
                 ),
-              );
-            },
-            tooltip: 'MTL Session Clock-In',
+              ),
+              const PopupMenuItem(
+                value: 'queue_status',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.info_outline),
+                  title: Text('Sync queue status'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'signature',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.draw, color: Colors.purple),
+                  title: Text('Signature + Geofence'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'mtl_session',
+                child: ListTile(
+                  dense: true,
+                  leading: Icon(Icons.verified_user, color: Colors.blue),
+                  title: Text('MTL Session Clock-In'),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -7045,8 +7477,17 @@ class _ClockInPageState extends State<ClockInPage>
                                       DataCell(Text(surname)),
                                       DataCell(
                                         Text(
-                                          learner['IDNumber']?.toString() ??
-                                              'N/A',
+                                          ((learner['IDNumber'] ??
+                                                          learner['idNumber'])
+                                                      ?.toString()
+                                                      .trim()
+                                                      .isNotEmpty ==
+                                                  true)
+                                              ? (learner['IDNumber'] ??
+                                                      learner['idNumber'])
+                                                  .toString()
+                                                  .trim()
+                                              : 'N/A',
                                         ),
                                       ),
                                       // Fingerprint status column

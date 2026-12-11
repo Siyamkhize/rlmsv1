@@ -44,7 +44,8 @@
         <activity
             android:name="com.example.rlmss.MainActivity"
             android:exported="true"
-            android:launchMode="singleTop"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.example.rlmss"
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
@@ -55,6 +56,11 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- ClockInResult returned by the Gendac biometric app (za.co.mtl.rlms) -->
+            <intent-filter>
+                <action android:name="com.example.rlmss.action.CLOCK_IN_RESULT" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
@@ -81,6 +87,14 @@
             android:name="be.tramckrijte.workmanager.BackgroundService"
             android:exported="false" />
         
+        <!-- SyncResult returned by the Gendac biometric app (za.co.mtl.rlms) -->
+        <receiver
+            android:name="com.example.rlmss.GendacResultReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.example.rlmss.action.SYNC_RESULT" />
+            </intent-filter>
+        </receiver>
         <!-- Receiver for boot completed to restart background tasks -->
         <receiver
             android:name="be.tramckrijte.workmanager.BootReceiver"
@@ -100,5 +114,7 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
+        <!-- Package visibility for the Gendac biometric app (required on Android 11+) -->
+        <package android:name="za.co.mtl.rlms" />
     </queries>
 </manifest>

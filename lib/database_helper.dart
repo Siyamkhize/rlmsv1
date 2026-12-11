@@ -1,11 +1,15 @@
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
+
 import 'config.dart';
+
 import 'package:crypto/crypto.dart';
+
 import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
@@ -16,6 +20,7 @@ import 'package:image/image.dart' as img;
 import 'package:flutter/foundation.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'utils/connectivity_utils.dart';
 import 'services/http_client_service.dart';
 import 'config/network_config.dart';
@@ -412,7 +417,10 @@ class DatabaseHelper {
       'Title': _sanitizeString(rawData['Title']),
       'Name': _sanitizeRequiredString(rawData['Name'], 'Unknown'),
       'Surname': _sanitizeRequiredString(rawData['Surname'], 'Unknown'),
-      'idNumber': _sanitizeRequiredString(rawData['idNumber'], 'Unknown'),
+      'idNumber': _sanitizeRequiredString(
+        rawData['idNumber'] ?? rawData['IDNumber'],
+        'Unknown',
+      ),
       'DateOfBirth': _sanitizeDate(rawData['DateOfBirth']),
       'PhoneNumber': _sanitizeString(rawData['PhoneNumber']),
       'Email': _sanitizeString(rawData['Email']),
@@ -734,7 +742,7 @@ class DatabaseHelper {
     final path = await getDatabasesPath();
     return openDatabase(
       join(path, _dbName),
-      version: 20, // ⬆️ BUMP for manual_clocking_evidence table migration
+      version: 21, // ⬆️ v21: Add ClassID/latitude/longitude/gps_accuracy/clocking_type to learner_clocking
       onUpgrade: (db, oldVersion, newVersion) async {
         debugPrint(
           '[DB] Upgrading database from version $oldVersion to $newVersion',
@@ -1492,6 +1500,40 @@ class DatabaseHelper {
             );
           }
         }
+
+        if (oldVersion < 21) {
+          // v21: Add missing columns to learner_clocking needed by Gendac biometric clock-in
+          debugPrint(
+            '[DB] ✅ v21 migration: Adding ClassID, latitude, longitude, gps_accuracy, clocking_type to learner_clocking',
+          );
+          final cols = await db.rawQuery(
+            "PRAGMA table_info('learner_clocking')",
+          );
+          final existing = cols
+              .map((c) => c['name']?.toString().toLowerCase())
+              .toSet();
+
+          final toAdd = <String, String>{
+            'ClassID': 'INTEGER',
+            'latitude': 'REAL DEFAULT 0',
+            'longitude': 'REAL DEFAULT 0',
+            'gps_accuracy': 'REAL DEFAULT 0',
+            'clocking_type': "TEXT DEFAULT 'standard'",
+          };
+
+          for (final entry in toAdd.entries) {
+            if (!existing.contains(entry.key.toLowerCase())) {
+              try {
+                await db.execute(
+                  'ALTER TABLE learner_clocking ADD COLUMN ${entry.key} ${entry.value}',
+                );
+                debugPrint('[DB] ✅ Added ${entry.key} to learner_clocking');
+              } catch (e) {
+                debugPrint('[DB] ❌ Error adding ${entry.key}: $e');
+              }
+            }
+          }
+        }
       },
       onCreate: (db, dbVersion) async {
         // Create example tables
@@ -1605,6 +1647,7 @@ class DatabaseHelper {
          CREATE TABLE learner_clocking (
     clocking_id INTEGER PRIMARY KEY AUTOINCREMENT,
     LearnerID INTEGER NOT NULL,
+    ClassID INTEGER,
     clock_date DATE NOT NULL,
     clock_in_time TIME NOT NULL,
     clock_out_time TIME,
@@ -1613,7 +1656,11 @@ class DatabaseHelper {
     synced INTEGER NOT NULL DEFAULT 0,
     user_latitude DECIMAL(10,6),
     user_longitude DECIMAL(10,6),
-    user_accuracy DECIMAL(10,6)
+    user_accuracy DECIMAL(10,6),
+    latitude REAL DEFAULT 0,
+    longitude REAL DEFAULT 0,
+    gps_accuracy REAL DEFAULT 0,
+    clocking_type TEXT DEFAULT 'standard'
  ); 
           ''');
 
@@ -3114,6 +3161,8 @@ updated_at TIMESTAMP
         mappedData['idNumber'] =
             (mappedData['idNumber']?.toString().trim().isNotEmpty ?? false)
             ? mappedData['idNumber']
+            : (mappedData['IDNumber']?.toString().trim().isNotEmpty ?? false)
+            ? mappedData['IDNumber']
             : 'UNKNOWN';
         mappedData['DateOfBirth'] =
             (mappedData['DateOfBirth']?.toString().trim().isNotEmpty ?? false)
@@ -3146,7 +3195,7 @@ updated_at TIMESTAMP
         'Title': learnerData['Title'] ?? 'N/A',
         'Name': learnerData['Name'] ?? '',
         'Surname': learnerData['Surname'] ?? '',
-        'idNumber': learnerData['idNumber'] ?? '',
+        'idNumber': learnerData['idNumber'] ?? learnerData['IDNumber'] ?? '',
         'DateOfBirth': learnerData['DateOfBirth'] ?? '1900-01-01',
         'PhoneNumber': learnerData['PhoneNumber'] ?? '',
         'Email': learnerData['Email'] ?? '',
@@ -3569,8 +3618,7 @@ updated_at TIMESTAMP
       final keepId = result.first['clocking_id'] as int;
       final deleted = await db.delete(
         'learner_clocking',
-        where:
-            'LearnerID = ? AND clock_date = ? AND clock_out_time IS NULL AND clocking_id != ?',
+        where: 'LearnerID = ? AND clock_date = ? AND clock_out_time IS NULL AND clocking_id != ?',
         whereArgs: [learnerID, clockDate, keepId],
       );
       debugPrint(
@@ -3585,9 +3633,8 @@ updated_at TIMESTAMP
   // Method to get all clocking data for today
   Future<List<Map<String, dynamic>>> getClockingDataForToday() async {
     final db = await database;
-    final today = DateFormat(
-      'yyyy-MM-dd',
-    ).format(DateTime.now()); // Format today's date
+    final today = DateFormat('yyyy-MM-dd')
+        .format(DateTime.now()); // Format today's date
 
     // Query to fetch data where the clock_date matches today's date
     return await db.query(
@@ -4534,8 +4581,7 @@ updated_at TIMESTAMP
   // Retrieve all sites data
   // Method to get sites where sdp_id exists (is not null)
   Future<List<Map<String, dynamic>>> getSites() async {
-    final db =
-        await database; // Assuming database is a reference to your SQLite database
+    final db = await database; // Assuming database is a reference to your SQLite database
     return await db.query(
       'sites',
       where: 'sdp_id IS NOT NULL', // Filter sites where sdp_id is not null
@@ -4761,8 +4807,7 @@ updated_at TIMESTAMP
       final classInfo = classData.first;
       final className =
           classInfo['className']; // Assuming the column is named 'className'
-      final classMax =
-          classInfo['numberOfLearners']; // Assuming the column is named 'numberOfLearners'
+      final classMax = classInfo['numberOfLearners']; // Assuming the column is named 'numberOfLearners'
       final siteID =
           classInfo['siteID']; // Assuming the column is named 'siteID'
 
@@ -5296,8 +5341,7 @@ updated_at TIMESTAMP
           {
             'filePath': filePath,
             'submitted_at': DateTime.now().toIso8601String(),
-            'synced':
-                0, // Set to 0 for manual entries so they can be updated later by a scan
+            'synced': 0, // Set to 0 for manual entries so they can be updated later by a scan
           },
           where: 'learnerID = ? AND type = ? AND exercise = ?',
           whereArgs: [learnerID.toString(), type, uniqueExercise],
@@ -5313,8 +5357,7 @@ updated_at TIMESTAMP
           'exercise': uniqueExercise,
           'filePath': filePath,
           'submitted_at': DateTime.now().toIso8601String(),
-          'synced':
-              0, // Set to 0 for manual entries so they can be updated later by a scan
+          'synced': 0, // Set to 0 for manual entries so they can be updated later by a scan
         });
         debugPrint(
           "Manual POE entry inserted: learnerID=$learnerID, type=$type, exercise=$uniqueExercise, filePath=$filePath",
@@ -5400,9 +5443,8 @@ updated_at TIMESTAMP
                         qualification['unitstandards'][unitStandardName];
 
                     // Extract unit standard ID from name
-                    final unitIdMatch = RegExp(
-                      r'^(\d{4,10})',
-                    ).firstMatch(unitStandardName);
+                    final unitIdMatch = RegExp(r'^(\d{4,10})')
+                        .firstMatch(unitStandardName);
                     final unitId = unitIdMatch?.group(1) ?? '';
 
                     // Add formative questions
@@ -5474,12 +5516,9 @@ updated_at TIMESTAMP
       '14555': '14555 - Conduct a bituminous seal operation',
       '13958': '13958 - Maintain and repair bituminous road surfaces',
       '261661': '261661 - Develop construction work plans',
-      '261664':
-          '261664 - Erect, use and dismantle access equipment for construction work',
-      '259604':
-          '259604 - Verify compliance to safety, health and environmental requirements in the workplace',
-      '14672':
-          '14672 - Describe the composition, roleplayers and the role of the construction industry in the South African economy',
+      '261664': '261664 - Erect, use and dismantle access equipment for construction work',
+      '259604': '259604 - Verify compliance to safety, health and environmental requirements in the workplace',
+      '14672': '14672 - Describe the composition, roleplayers and the role of the construction industry in the South African economy',
     };
 
     if (unitStandardNames.containsKey(unitId)) {
@@ -5939,8 +5978,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
   // Insert material form into the local database
   Future<int> insertMaterialForm(Map<String, dynamic> materialForm) async {
-    final db =
-        await database; // Open the database (replace `database` with your DB object)
+    final db = await database; // Open the database (replace `database` with your DB object)
     return await db.insert(
       'material_forms',
       materialForm,
@@ -6676,9 +6714,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
     if (unsyncedLearners.isEmpty) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('No data to sync')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('No data to sync')));
       return;
     }
 
@@ -6762,9 +6799,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       }
 
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
     } else {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -6797,9 +6833,8 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
     } catch (e) {
       debugPrint('Error submitting learner data: $e');
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Error saving data: $e')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error saving data: $e')));
     }
   }
 
@@ -7512,11 +7547,17 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
 
             for (var field in fieldsToMerge) {
               final serverValue = learner[field]?.toString();
+              // Server may send IDNumber (uppercase) instead of idNumber
+              final serverValueAlt = field == 'idNumber'
+                  ? learner['IDNumber']?.toString()
+                  : null;
               final localValue = existingLearner?[field]?.toString();
 
               // Use server value if it's present and not empty, otherwise use local value
               if (serverValue != null && serverValue.isNotEmpty) {
                 learnerData[field] = serverValue;
+              } else if (serverValueAlt != null && serverValueAlt.isNotEmpty) {
+                learnerData[field] = serverValueAlt;
               } else if (localValue != null && localValue.isNotEmpty) {
                 learnerData[field] = localValue;
               }
@@ -9277,8 +9318,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
       debugPrint('[SYNC] Querying for unsynced fingerprints...');
       final fingerprints = await db.query(
         'learnerdetails',
-        where:
-            'synced = ? AND (zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL)',
+        where: 'synced = ? AND (zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL)',
         whereArgs: [0],
       );
 
@@ -9293,8 +9333,7 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
           'futronic_left_template',
           'futronic_right_template',
         ],
-        where:
-            'zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL',
+        where: 'zkteco_left_template IS NOT NULL OR zkteco_right_template IS NOT NULL OR futronic_left_template IS NOT NULL OR futronic_right_template IS NOT NULL',
       );
 
       debugPrint(
@@ -9666,18 +9705,14 @@ GROUP BY p.project_id, p.Project_name, JSON_EXTRACT(p.project_pathway, '\$[0].na
     required String assessmentDate,
   }) async {
     final db = await database;
-    return await db.insert(
-      'pothole_checklist_scanned_documents',
-      {
-        'learner_id': learnerId,
-        'assessor_id': assessorId,
-        'document_path': documentPath,
-        'assessment_date': assessmentDate,
-        'created_at': DateTime.now().toIso8601String(),
-        'synced': 0,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    return await db.insert('pothole_checklist_scanned_documents', {
+      'learner_id': learnerId,
+      'assessor_id': assessorId,
+      'document_path': documentPath,
+      'assessment_date': assessmentDate,
+      'created_at': DateTime.now().toIso8601String(),
+      'synced': 0,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   /// Get scanned document for a specific learner and assessor

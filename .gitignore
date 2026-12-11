@@ -54,6 +54,44 @@ Thumbs.db
 *.apk
 *.aab
 build/
+
+# AI agent working directories
+.agents/
+.dbg/
+.kiro/
+
+# One-off build/fix scripts at root
+*.bat
+*.cmd
+*.ps1
+*.py
+*.sh
+
+# Agent-generated markdown reports at root
+# (keep docs/ and proper README files)
+!docs/*.md
+!docs/**/*.md
+[A-Z]*_*.md
+[A-Z]*.md
+
+# Loose debug/test files at root
+debug_*.dart
+test_*.dart
+fix_*.dart
+*.patch
+query
+
+# Third-party SDK demos
+AnsiSDKDemo*/
+
+# Temporary database snapshots
+*.db
+*_debug.db
+
+# Loose JSON test payloads
+poe_*.json
+server_response.json
+test_input.json
 .dart_tool/
 
 # Local config files (not used)
