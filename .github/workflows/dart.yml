@@ -72,11 +72,16 @@ jobs:
           flutter pub get
           flutter pub cache repair
 
+      - name: Create local.properties
+        run: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
+          echo "flutter.sdk=$FLUTTER_ROOT" >> android/local.properties
+
       - name: Clean build
         run: flutter clean
 
       - name: Build APK (${{ matrix.flavor }})
-        run: flutter build apk --release --flavor ${{ matrix.flavor }}
+        run: flutter build apk --debug --flavor ${{ matrix.flavor }}
         continue-on-error: true
 
       - name: Upload APK artifact
